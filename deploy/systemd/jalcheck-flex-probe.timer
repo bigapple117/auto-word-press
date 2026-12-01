@@ -1,0 +1,10 @@
+# 매시간 30분쯤(자동 주제 회차 정각과 겹치지 않게) Flex 혼잡 시험 요청 1번.
+[Unit]
+Description=Hourly Jalcheck Gemini Flex probe
+
+[Timer]
+OnCalendar=*-*-* *:30:00
+RandomizedDelaySec=5min
+
+[Install]
+WantedBy=timers.target

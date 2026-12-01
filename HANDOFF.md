@@ -1135,3 +1135,12 @@
 - 사용자 선택 1(오래된 순 3개만 먼저, 비용 본 뒤 며칠에 나눠 2~3개씩): `jobctl retry 60 61 62` → 셋 다 승인 대기(글 336·339·342, 09:24~09:49 UTC). 사이트 200.
 - Flex: 09:09~09:49 사이 'Flex 혼잡·지연, 일반 요금으로 다시 요청' 20번(전부 503) → 이 3편은 대부분 일반 요금. 성공한 Flex 요청 수는 로그로 못 셈.
 - 남은 일: (1) 사용자가 텔레그램에서 60~62 검토·승인 (2) 며칠 뒤 AI Studio 사용량 화면 캡처로 12월 사용액·Flex 할인 반영 확인 → 글 1편당 비용 계산 (3) 그 뒤 63~88 나머지 26개를 2~3개씩 나눠 retry(승인 후). 71·73은 kinfa 사이트가 계속 막혀 있으면 또 실패할 수 있음 (4) Flex 503이 계속 많으면 시간대(한국 새벽 등) 조정 검토
+
+## 2026-12-01 Flex 혼잡 시 기다렸다 다시 + 매시간 혼잡 시험 — 지시: 사용자("1", "몇 시인지 모르면 24시간 다 시도해 봐야") / 작업: Claude(오라클2) / 검토: Gemini neon-high(CHANGES_REQUESTED → 반영, 평가 좋음, 전문 ~/.claude/ask-ai/logs/20261201-225506-1549481-리뷰.md)
+- 왜: 12-01 저녁 Flex 요청이 계속 503 혼잡 → 즉시 일반 요금으로 넘어가 할인 못 받음. 사용자 "글 생성은 언제 해도 상관없음". 시간대만 옮기는 건 근거 없음(18시 KST = 미국 새벽 1시에도 혼잡, 22시 54분 시험도 503).
+- `src/ai_generator.py` `_call`: Flex 503·5xx·시간 초과면 5·10·15분(`FLEX_WAITS`) 기다렸다 Flex로 다시. 그래도 혼잡하면 그 모델은 1시간(`FLEX_PAUSE_S`) Flex 건너뛰고 일반 요금(모델별, 클래스 공유 → freshness·source-watch 스레드도 함께 봄, 기다린 뒤 다시 확인). 429는 예전처럼 기다림 없이 바로 일반 요금(`_call_with_retry`의 '429는 다음 모델로' 의도 유지). 403 등은 그대로 실패. 시계는 time.monotonic.
+- `src/flex_stats.py`(신규): Flex 결과를 `data/flex_log.csv`(time_utc, kind=job|probe, model, result=ok|503|429|timeout|403…, seconds)에 기록. 실행기·시험 요청 두 프로세스가 쓰므로 flock, 헤더는 파일이 비었을 때만, 기록 실패는 삼킴. `by_hour`로 한국 시각별 집계.
+- `scripts/flex_probe.py` + `deploy/systemd/jalcheck-flex-probe.{service,timer}`(설치·enable 완료): 매시간 30분쯤 "1+1" Flex 요청 1번(일반 요금으로 넘기지 않음). 표: `.venv/bin/python scripts/flex_probe.py --report`.
+- 감수한 점: 혼잡한 날 Flex 요청 하나가 최악 약 95분(15분 대기열 시간 초과×4 + 기다림 30분) 늦어질 수 있음. 기다리는 sleep은 종료 신호에 안 깨어나 실행기 재시작 시 90초 뒤 강제 종료 → 진행 중 작업은 시작 시 recover_interrupted로 되돌아가 처음부터 다시(비용 다시 듦). 재시작은 진행 중 작업 없을 때만.
+- 검증: pytest 865 통과(tests/test_generator_flex.py 18개). 실행기 재시작 2026-12-01 14:00 UTC(진행 중 작업 없음 확인), 사이트 200. 시험 요청 1번(13:54 UTC) = 503.
+- 남은 일: 12-05 10:00 KST 알림(remind de24d3)에서 `flex_probe.py --report`로 덜 붐비는 시간 확인 → 자동 주제 시각(`src/topic_service.py` AUTO_HOURS = (9, 15) KST) 옮길지 제안. 1~2주 모아도 매시간 혼잡이면 Flex 효과가 작다는 뜻이니 ②(자료 캐시) 등 다른 절감책으로.

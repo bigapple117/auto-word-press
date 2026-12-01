@@ -10,6 +10,7 @@ import logging
 import re
 import unicodedata
 import time
+from pathlib import Path
 from datetime import date, datetime, timedelta, timezone
 from dataclasses import dataclass, field
 from typing import Any, Callable, Literal, Sequence
@@ -19,6 +20,7 @@ from google.genai import errors as genai_errors
 from google.genai import types
 from pydantic import BaseModel, Field, ValidationError
 
+from src import flex_stats
 from src.config import Settings
 from src.link_check import check_action_links, home_links_overpromising
 from src.content_schema import (MasterContent, Shorts, paragraph_text, section_paragraphs,
@@ -42,6 +44,12 @@ NARRATION_PROBLEM = "쇼츠 내레이션 전체 길이"
 REQUEST_TIMEOUT_MS = 300_000
 # Flex 요청은 Google 대기열에서 1~15분 기다릴 수 있어 공식 문서 권장(10분 이상)대로 길게 잡는다.
 FLEX_TIMEOUT_MS = 900_000
+# Flex가 혼잡(503 등 5xx·시간 초과)하면 바로 일반 요금으로 넘기지 않고 이만큼 기다렸다 Flex로 다시 보낸다(초).
+# 글은 언제 나와도 되므로(사용자 2026-12-01) 할인 기회를 늘리는 쪽을 고름.
+FLEX_WAITS = (300, 600, 900)
+# 429(한도)는 기다려도 잘 안 풀려 예전처럼 바로 일반 요금으로 넘긴다.
+# 기다려도 계속 혼잡하면 그 모델은 이 시간(초) 동안 Flex를 건너뛰고 일반 요금으로 바로 보낸다(글 하나가 끝없이 늦어지지 않게).
+FLEX_PAUSE_S = 3600
 
 _TRANSIENT_CODES = {429, 500, 502, 503, 504}
 _EMOJI = re.compile(
@@ -831,11 +839,17 @@ class ContentGenerator:
         retry_waits: Sequence[float] = RETRY_WAITS,
         blog_fallback: bool = False,
         flex: bool = False,
+        flex_waits: Sequence[float] = FLEX_WAITS,
+        flex_log: Path | None = None,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self.client = client
         # True면 매 요청을 Flex 요금(50% 할인)으로 먼저 보내고, 혼잡·시간 초과면 같은 모델을 일반 요금으로 다시 보낸다.
         # 모델·지시문·자료는 그대로라 글 내용은 같고 응답만 늦어질 수 있다.
         self.flex = flex
+        self.flex_waits = tuple(flex_waits)
+        self.flex_log = flex_log      # Flex 요청 결과를 시간대별로 모으는 CSV(덜 붐비는 시간 찾기)
+        self.clock = clock
         self.models = list(dict.fromkeys(m for m in (model, second_model, fallback_model) if m))
         # 블로그 본문은 1순위 모델 → 차선 모델 순서로만 쓴다(매번 1순위부터 시도하므로
         # 1순위 한도가 다시 채워지면 자동으로 1순위로 돌아감). 가장 가벼운 예비 모델 글은
@@ -854,20 +868,46 @@ class ContentGenerator:
         )
         kwargs.setdefault("second_model", settings.gemini_second_model or None)
         kwargs.setdefault("flex", settings.gemini_flex)
+        kwargs.setdefault("flex_log", flex_stats.log_path(settings))
         return cls(client, settings.gemini_model, **kwargs)
 
     def _call(self, model: str, prompt: str, schema: type = MasterContent,
               system: str = SYSTEM_INSTRUCTION, flex: bool | None = None) -> str:
         """flex: None이면 self.flex를 따른다. 사용자가 텔레그램에서 바로 기다리는 짧은 요청은 False."""
-        if self.flex if flex is None else flex:
-            try:
-                return self._request(model, prompt, schema, system, flex=True)
-            except Exception as exc:  # noqa: BLE001 - 일시 오류만 일반 요금으로 넘긴다
-                if not _is_transient(exc):
-                    raise
-                # Flex는 서버가 자동으로 일반 요금으로 바꿔 주지 않으므로 여기서 한 번 넘긴다.
-                log.warning("%s Flex 혼잡·지연(%s), 일반 요금으로 다시 요청", model, exc)
+        if (self.flex if flex is None else flex) and not self._flex_paused(model):
+            waits = (0, *self.flex_waits)
+            for i, wait in enumerate(waits):
+                if wait:
+                    log.info("%s Flex 혼잡, %d초 기다렸다 Flex로 다시 요청(%d/%d)", model, wait, i, len(waits) - 1)
+                    self.sleep(wait)
+                    if self._flex_paused(model):   # 기다리는 동안 다른 작업이 '계속 혼잡'으로 판정함
+                        break
+                start = self.clock()
+                try:
+                    text = self._request(model, prompt, schema, system, flex=True)
+                except Exception as exc:  # noqa: BLE001 - 혼잡만 기다렸다 다시 보낸다
+                    flex_stats.record(self.flex_log, "job", model, flex_stats.outcome(exc), self.clock() - start)
+                    if not _is_transient(exc):
+                        raise
+                    log.warning("%s Flex 혼잡·지연(%s)", model, exc)
+                    if getattr(exc, "code", None) == 429:
+                        break
+                    continue
+                flex_stats.record(self.flex_log, "job", model, "ok", self.clock() - start)
+                ContentGenerator._flex_pause_until.pop(model, None)
+                return text
+            else:
+                ContentGenerator._flex_pause_until[model] = self.clock() + FLEX_PAUSE_S
+                log.warning("%s Flex 계속 혼잡, %d분 동안 이 모델은 Flex 건너뜀", model, FLEX_PAUSE_S // 60)
+            # Flex는 서버가 자동으로 일반 요금으로 바꿔 주지 않으므로 여기서 넘긴다.
+            log.warning("%s Flex 대신 일반 요금으로 다시 요청", model)
         return self._request(model, prompt, schema, system, flex=False)
+
+    # 모델별로 기다려도 Flex가 계속 혼잡했던 시각 + FLEX_PAUSE_S. 실행기 안 모든 생성기·스레드가 함께 본다.
+    _flex_pause_until: dict[str, float] = {}
+
+    def _flex_paused(self, model: str) -> bool:
+        return self.clock() < ContentGenerator._flex_pause_until.get(model, 0.0)
 
     def _request(self, model: str, prompt: str, schema: type, system: str, flex: bool) -> str:
         extra: dict[str, Any] = {}

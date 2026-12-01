@@ -1,0 +1,19 @@
+# Flex 혼잡 시험 요청(한 번 실행). jalcheck-flex-probe.timer가 매시간 실행한다.
+# 설치: sudo cp deploy/systemd/jalcheck-flex-probe.* /etc/systemd/system/ && sudo systemctl daemon-reload
+#       sudo systemctl enable --now jalcheck-flex-probe.timer
+# 결과 표: .venv/bin/python scripts/flex_probe.py --report
+[Unit]
+Description=Jalcheck Gemini Flex congestion probe
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=ubuntu
+Group=ubuntu
+WorkingDirectory=/home/ubuntu/auto-word-press
+ExecStart=/home/ubuntu/auto-word-press/.venv/bin/python scripts/flex_probe.py
+Environment=PYTHONUNBUFFERED=1
+Nice=15
+CPUWeight=20
+TimeoutStartSec=20min
