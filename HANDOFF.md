@@ -1128,3 +1128,10 @@
 
 - 2026-11-29 서치 콘솔 2주 재확인(데이터 기준 11-23): 색인 9→32, 미색인 31→72(NOINDEX 34 정상, 크롤링됨-미색인 30, 발견됨-미색인 6, 404 2), 검색 클릭 0→22회. 크롤링됨-미색인 30개 중 27개는 /tag/…/feed/·/category/…/feed/·/comments/feed/ 피드 주소(구글이 원래 색인 안 함), 실제 글은 3개(telecom-fee-reduction-guide, senior-employment-eligibility-application-guide, dourunuri-social-insurance-support, 11-20~24 발행, 200·noindex 없음 확인). 사용자 결정: 피드 주소 차단 없이 그대로 둠(검색 성적 영향 거의 없음). 남은 일: (아래 추가 확인으로 글 3개 색인·404 원인 모두 해결됨) nginx 로그상 Googlebot 하루 1~40회, Yeti 이틀에 한 번꼴, 사이트맵 모두 200
   - 같은 날 추가 확인: 404 2개는 /*(워드프레스 미리 불러오기 규칙 speculationrules의 href_matches "/*"를 구글이 주소로 오인)과 /cdn-cgi/l/email-protection(Cloudflare 이메일 가리기 흔적, 현재 페이지엔 없음) → 둘 다 조치 불필요. URL 검사 결과 telecom-fee-reduction-guide·senior-employment-eligibility-application-guide는 "URL이 Google에 등록되어 있음"(콘솔 표 11-23 기준보다 최신). dourunuri도 21:10 캡처로 "등록되어 있음" 확인 → 글 3개 모두 색인됨
+
+## 2026-12-01 12월 Gemini 한도 풀림 확인·실패 작업 재시도 1차 — 예약 알림 대화, 지시: 사용자("1"), 작업: Claude(오라클2)
+- 실패 작업: 60~88번 29개(27개 Spend cap 403, 71 햇살론·73 소액생계비대출은 kinfa.or.kr 접속 실패+Gemini 대신 읽기 403). 88번은 12-01 00:05 UTC까지도 403.
+- 한도 확인(09:0x UTC): 3.8 Flash 일반 요금 짧은 요청 정상(403 없음) → 12월 크레딧 들어옴. Flex 짧은 요청 2번은 503 혼잡.
+- 사용자 선택 1(오래된 순 3개만 먼저, 비용 본 뒤 며칠에 나눠 2~3개씩): `jobctl retry 60 61 62` → 셋 다 승인 대기(글 336·339·342, 09:24~09:49 UTC). 사이트 200.
+- Flex: 09:09~09:49 사이 'Flex 혼잡·지연, 일반 요금으로 다시 요청' 20번(전부 503) → 이 3편은 대부분 일반 요금. 성공한 Flex 요청 수는 로그로 못 셈.
+- 남은 일: (1) 사용자가 텔레그램에서 60~62 검토·승인 (2) 며칠 뒤 AI Studio 사용량 화면 캡처로 12월 사용액·Flex 할인 반영 확인 → 글 1편당 비용 계산 (3) 그 뒤 63~88 나머지 26개를 2~3개씩 나눠 retry(승인 후). 71·73은 kinfa 사이트가 계속 막혀 있으면 또 실패할 수 있음 (4) Flex 503이 계속 많으면 시간대(한국 새벽 등) 조정 검토
