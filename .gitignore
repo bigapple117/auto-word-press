@@ -6,3 +6,4 @@ assets/fonts/*.otf
 __pycache__/
 *.pyc
 data/
+backups/
