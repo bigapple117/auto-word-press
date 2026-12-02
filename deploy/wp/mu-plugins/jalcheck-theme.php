@@ -35,3 +35,43 @@ add_filter('pings_open', '__return_false', 20);
 add_filter('comments_array', static function ($comments) {
     return is_admin() ? $comments : [];
 }, 20);
+
+/**
+ * 머리말 분류 메뉴에서 지금 보는 분류를 표시한다(분류 페이지, 또는 글의 첫 분류).
+ * 메뉴 링크가 '직접 입력 주소'라 워드프레스가 현재 위치를 몰라서 여기서 class를 붙인다.
+ * 휴대폰에서 메뉴가 옆으로 넘치면, 표시된 분류가 화면 안에 보이게 메뉴 목록(ul)만 옆으로 민다(페이지는 안 움직임).
+ */
+function jalcheck_current_category_slug(): string {
+    if (is_category()) {
+        $term = get_queried_object();
+        return $term instanceof WP_Term ? $term->slug : '';
+    }
+    if (is_singular('post')) {
+        $cats = get_the_category(get_queried_object_id());
+        return $cats ? $cats[0]->slug : '';
+    }
+    return '';
+}
+
+add_filter('render_block_core/navigation-link', static function (string $html, array $block): string {
+    $slug = jalcheck_current_category_slug();
+    $url = $block['attrs']['url'] ?? '';
+    if ($slug === '' || $url !== '/category/' . $slug . '/') {
+        return $html;
+    }
+    $html = preg_replace('/class="wp-block-navigation-item /', 'class="wp-block-navigation-item current-menu-item ', $html, 1);
+    if (is_category()) {
+        $html = preg_replace('/<a class="wp-block-navigation-item__content"/', '<a aria-current="page" class="wp-block-navigation-item__content"', $html, 1);
+    }
+    return $html;
+}, 10, 2);
+
+add_action('wp_footer', static function (): void {
+    if (jalcheck_current_category_slug() === '') {
+        return;
+    }
+    echo "<script>(function(){var n=document.querySelector('.jc-head-nav .wp-block-navigation__container'),c=n&&n.querySelector('.current-menu-item');"
+        . "if(!n||!c||n.scrollWidth<=n.clientWidth)return;"
+        . "var l=c.getBoundingClientRect().left-n.getBoundingClientRect().left+n.scrollLeft;"
+        . "if(l+c.offsetWidth>n.scrollLeft+n.clientWidth-40)n.scrollLeft=l-24;})();</script>\n";
+});

@@ -36,7 +36,9 @@ header.wp-block-template-part { border-bottom: 1px solid var(--jc-line); }
 .jc-head-nav .wp-block-navigation-item { align-items: center; }
 .jc-head-nav { gap: 18px; font-size: 0.9375rem; font-weight: 500; }
 .jc-head-nav .wp-block-navigation-item a.wp-block-navigation-item__content { display: inline-flex; align-items: center; min-height: 44px; color: var(--jc-muted); text-decoration: none; white-space: nowrap; }
-.jc-head-nav a:hover, .jc-head-nav .current-menu-item a { color: var(--jc-text); }
+.jc-head-nav a:hover { color: var(--jc-text); }
+/* 지금 보는 분류(분류 페이지·글의 분류): mu-plugin jalcheck-theme.php가 current-menu-item을 붙인다 */
+.jc-head-nav .current-menu-item a.wp-block-navigation-item__content { color: var(--jc-accent); font-weight: 700; }
 .jc-head-search .wp-block-search__button {
   width: 44px; height: 44px; padding: 0; margin: 0; border-radius: 50%;
   border: 1px solid var(--jc-line); background: #fff; color: var(--jc-text);
@@ -53,13 +55,20 @@ header.wp-block-template-part .wp-block-group.alignwide:has(> .jc-head-right) { 
 .jc-head-search.wp-block-search__button-only:not(.wp-block-search__searchfield-hidden) .wp-block-search__input { flex: 1; min-width: 0; height: 44px; width: auto !important; border-color: var(--jc-accent); }
 @media (max-width: 640px) {
   .jc-logo { font-size: 1.125rem; }
-  /* 휴대폰: 1줄 로고·검색, 2줄 분류 메뉴(분류가 늘면 옆으로 밀어 봄) */
+}
+/* 휴대폰·태블릿: 1줄 로고·검색, 2줄 분류 메뉴(넘치면 옆으로 밀어 봄).
+   분류 7개는 로고·검색과 한 줄에 두려면 약 900px이 필요해서 960px까지 두 줄로 둔다. */
+@media (max-width: 960px) {
   header.wp-block-template-part .wp-block-group.alignwide:has(> .jc-head-right) { flex-wrap: wrap; row-gap: 0; padding-bottom: 4px !important; }
   header .wp-block-group.jc-head-right { display: contents !important; }
   .jc-logo { order: 1; }
   .jc-head-search { order: 2; margin-left: auto; }
   .jc-head-nav { order: 3; flex-basis: 100%; gap: 20px; font-size: 0.9375rem; overflow-x: auto; scrollbar-width: none; }
-  .jc-head-nav .wp-block-navigation__container { flex-wrap: nowrap; gap: 20px; }
+  /* 실제로 옆으로 밀리는 것은 안쪽 목록(ul) */
+  .jc-head-nav .wp-block-navigation__container { flex-wrap: nowrap; gap: 20px; padding-right: 36px; overflow-x: auto; scrollbar-width: none; }
+  .jc-head-nav .wp-block-navigation__container::-webkit-scrollbar { display: none; }
+  /* 오른쪽 끝을 흐리게: 옆에 메뉴가 더 있다는 표시. 끝까지 밀면 마지막 메뉴는 오른쪽 여백(36px) 덕에 선명하게 보인다 */
+  .jc-head-nav { -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 36px), transparent); mask-image: linear-gradient(to right, #000 calc(100% - 36px), transparent); }
   header .jc-head-nav.wp-block-navigation, header .jc-head-nav .wp-block-navigation__container { justify-content: flex-start !important; }
   .jc-head-search.wp-block-search__button-only:not(.wp-block-search__searchfield-hidden) { top: var(--wp--preset--spacing--30); transform: none; }
 }
