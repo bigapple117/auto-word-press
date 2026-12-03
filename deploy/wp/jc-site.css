@@ -137,7 +137,7 @@ main.jc-home { margin-top: 0; padding-bottom: 0; }
 @media (max-width: 759px) {
   .jc-home .jc-cards { grid-template-columns: 1fr !important; gap: 0 !important; }
   .jc-card {
-    display: grid; grid-template-columns: 1fr 92px; grid-template-areas: "meta img" "title img";
+    display: grid; grid-template-columns: minmax(0, 1fr) 92px; grid-template-areas: "meta img" "title img";
     grid-template-rows: auto 1fr; column-gap: 14px; row-gap: 4px; align-items: start;
     padding: 16px 0; border-bottom: 1px solid var(--jc-line); height: auto;
   }
@@ -149,6 +149,16 @@ main.jc-home { margin-top: 0; padding-bottom: 0; }
   .jc-card .jc-card__title { grid-area: title; }
   .jc-home .jc-card__title { font-size: 1.0625rem; line-height: 1.45; }
   .jc-card .jc-card__excerpt { display: none; }
+  /* 사진 없는 글: 제목이 줄 전체를 씀(빈 사진 칸 방지) */
+  .jc-card:not(:has(.jc-card__img)) { grid-template-columns: minmax(0, 1fr); grid-template-areas: "meta" "title"; }
+  /* 줄 전체를 누르면 글이 열림(제목 링크를 카드 전체로 넓힘), 분류 이름은 그 위에서 따로 눌림 */
+  .jc-card { position: relative; }
+  .jc-card .jc-card__title a::after { content: ""; position: absolute; inset: 0; }
+  .jc-card .jc-card-meta__cat a { position: relative; z-index: 1; }
+  /* 검색 결과는 왜 나왔는지 보이도록 요약 2줄 유지 */
+  body.search .jc-card { grid-template-rows: auto 1fr auto; grid-template-areas: "meta img" "title img" "excerpt excerpt"; }
+  body.search .jc-card:not(:has(.jc-card__img)) { grid-template-areas: "meta" "title" "excerpt"; }
+  body.search .jc-card .jc-card__excerpt { display: block; grid-area: excerpt; margin-top: 6px !important; }
 }
 
 /* 제도별로 찾기 (태그) */
