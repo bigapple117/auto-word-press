@@ -1,0 +1,27 @@
+/* 홈 시안 v2 (2026-12-03): ③ 대표 글 아래 빈 공간 줄이기 ④ 휴대폰 최신 글 목록형 ⑤ 검색 버튼 가볍게 */
+
+/* ③ 대표 글 ↔ 최신 체크리스트 사이: 56px → 약 32px, 사이에 얇은 선 */
+.jc-home-sec--feature { padding-bottom: 20px; }
+.jc-home-sec--feature + .jc-home-sec { padding-top: 22px; border-top: 1px solid var(--jc-line); }
+
+/* ⑤ 검색 버튼: 누르는 크기(44px)는 그대로, 테두리 동그라미만 없앰 */
+.jc-head-search .wp-block-search__button { border-color: transparent; }
+.jc-head-search .wp-block-search__button:hover { background: var(--jc-soft); }
+
+/* ④ 휴대폰: 최신 글을 목록형으로(왼쪽 글, 오른쪽 작은 사진) */
+@media (max-width: 759px) {
+  .jc-home .jc-cards { grid-template-columns: 1fr !important; gap: 0 !important; }
+  .jc-card {
+    display: grid; grid-template-columns: 1fr 92px; grid-template-areas: "meta img" "title img";
+    grid-template-rows: auto 1fr; column-gap: 14px; row-gap: 4px; align-items: start;
+    padding: 16px 0; border-bottom: 1px solid var(--jc-line); height: auto;
+  }
+  .jc-cards > li:first-child .jc-card { padding-top: 4px; }
+  .jc-cards > li:last-child .jc-card { border-bottom: 0; }
+  .jc-card .jc-card__img { grid-area: img; }
+  .jc-card .jc-card__img img { aspect-ratio: 1 / 1 !important; width: 92px; height: 92px !important; border-radius: 8px; }
+  .jc-card .jc-card-meta { grid-area: meta; }
+  .jc-card .jc-card__title { grid-area: title; }
+  .jc-home .jc-card__title { font-size: 1.0625rem; line-height: 1.45; }
+  .jc-card .jc-card__excerpt { display: none; }
+}

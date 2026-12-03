@@ -1153,3 +1153,8 @@
 - 스크립트: scripts/split_categories_20261202.py(--dry-run, --restore). 바꾸기 전 글별 분류 저장: backups/categories-20261202-152225.json(Git 제외, .gitignore에 backups/ 추가).
 - 메뉴: deploy/wp/parts/header.html에 4개 추가. jc-site.css — 960px 이하는 1줄 로고·검색 / 2줄 분류(7개를 한 줄에 두려면 약 900px 필요, 768px에서 로고와 겹쳤음), 옆으로 밀리는 건 안쪽 ul(바깥 nav가 아님), 오른쪽 36px 흐림 + 같은 폭 오른쪽 여백(끝까지 밀면 마지막 메뉴 선명), 현재 분류는 강조색·굵게. mu-plugin jalcheck-theme.php — 분류 페이지·글 페이지에서 해당 메뉴에 current-menu-item(분류 페이지는 aria-current도), 넘칠 때 현재 분류가 보이게 ul만 옆으로 밀기(페이지는 안 움직임). 서버 원본 백업: ~/backups/2026-12-02-category-menu/, data/backups/site-pages-20261202-152322, ~/backups/2026-12-02-site-css/.
 - 검증(캡처 320·390·768·900·961·1024·1280): 가로 넘침 없음, 390에서 연금·노후 분류·글 페이지는 메뉴가 자동으로 밀려 '연금·노후' 강조 보임, 768은 두 줄·겹침 없음, 961 이상 한 줄, 휴대폰 검색창 열림 정상, 새 분류 페이지 4개 200.
+
+## 2026-12-03 분류 2편 정리 + 홈 시안 v2(미리보기만) — 지시: 사용자("1번 하고 3·4·5 시안") / 작업: Claude(오라클2)
+- 분류 나누기 뒤 자동 임시 글 4편(365·368·370·372)은 새 분류를 맞게 고름 확인. 나누기 전에 분류가 정해진 2편 이동: 346 국민연금 출산크레딧 → 연금·노후, 354 한부모 아동양육비(대기) → 출산·육아. 이전 값 backups/categories-20261203-two-posts.json.
+- 홈 시안 v2(deploy/wp/preview/home-v2.css): ③ 대표 글 아래 간격 56→약 43px(얇은 선 포함) ④ 759px 이하 최신 글 목록형(왼쪽 분류·날짜·제목, 오른쪽 92px 정사각 사진, 요약 숨김; 카드 높이 311→113px) ⑤ 검색 버튼 테두리 제거(누르는 크기 44px 유지).
+- 미리보기: 임시 mu-plugin jalcheck-preview.php + jalcheck-preview-home-v2.css를 서버 mu-plugins에 둠. https://jalcheck.com/?jc_preview=home-v2 에서만 CSS 추가(noindex). 승인되면 jc-site.css에 합쳐 apply_site_css.py 후 서버의 두 preview 파일 삭제, 거절돼도 두 파일 삭제.
