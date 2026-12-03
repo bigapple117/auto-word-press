@@ -34,8 +34,9 @@ class FakeGenerator:
 
     model = "gemini-3.8-flash"
 
-    def generate(self, topic, sources, seconds, news=(), checks=()):
+    def generate(self, topic, sources, seconds, news=(), checks=(), recent_titles=(), keep_title=None):
         self.calls += 1
+        self.title_args = (list(recent_titles), keep_title)
         return GenerationResult(MasterContent.model_validate(good_data()), self.model, 1, ["경고 하나"])
 
     def review(self, topic, sources, seconds, result):
@@ -1065,3 +1066,18 @@ def test_keep_next_at_bottom_skips_when_nothing_waits_or_busy(env, monkeypatch):
     busy.acquire()                                                       # 다른 스레드가 버튼 처리 중
     monkeypatch.setattr(o, "_BOTTOM_LOCK", busy)
     assert orch.keep_next_at_bottom() is False and len(svc.telegram.texts) == sent
+
+
+def test_new_post_gets_recent_titles_and_refresh_keeps_original_title(env):
+    orch, svc, conn, calls = env
+    first = db.create_job(conn, "근로장려금 신청 자격")
+    orch.run_once()
+    first_title = db.get_job(conn, first)["title"]
+    db.create_job(conn, "자녀장려금")
+    orch.run_once()
+    assert svc.generator.title_args == ([first_title], None)
+    db.create_job(conn, "근로장려금", mode="blog", source_ref="refresh:7:2026-12-03T00:00:00",
+                  checkpoint={"target": {"post_id": 7, "link": "https://jalcheck.com/a", "title": "원래 제목 그대로",
+                                         "checks": []}})
+    orch.run_once()
+    assert svc.generator.title_args == ([], "원래 제목 그대로")

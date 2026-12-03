@@ -411,6 +411,24 @@ def tidy_shorts_cards(c: MasterContent) -> tuple[MasterContent, list[str]]:
     return c.model_copy(update={"shorts": shorts}), warnings
 
 
+# 어느 제도 글에나 붙는 말. 3개 이상이거나, 2개인데 숫자(금액·기한)가 없으면 '대상과 신청 방법' 같은
+# 목차식 나열이라 다시 쓰게 한다. 2026-12-03 발행·임시 글 68개 중 28개가 3개 이상(대상 43·신청 방법 32번)
+# → 목록에서 글끼리 구별이 안 됨. 띄어쓰기 차이('신청방법')는 공백을 빼고 비교한다.
+TITLE_GENERIC_WORDS = ("대상", "자격", "조건", "요건", "신청방법", "신청절차", "계산법",
+                       "정리", "안내", "확인방법", "확인법", "기준")
+TITLE_WARNING = "제목이 목차식 나열입니다"
+
+
+def title_problems(title: str) -> list[str]:
+    """새 글 제목이 일반 말만 늘어놓았으면 고칠 점. 발행 글 갱신(원래 제목 유지)에는 쓰지 않는다."""
+    compact = re.sub(r"\s+", "", title)
+    found = [w for w in TITLE_GENERIC_WORDS if w in compact]
+    if len(found) >= 3 or (len(found) == 2 and not re.search(r"\d", title)):
+        return [f"제목이 '{'·'.join(found)}'처럼 어느 글에나 붙는 말을 늘어놓았습니다. [제목 규칙]대로 제도 이름 뒤에 "
+                "이 글만의 구체적인 핵심(본문에 쓴 금액·기한·놓치는 조건 등) 하나를 넣어 제목만 다시 쓰세요."]
+    return []
+
+
 def check_content(
     c: MasterContent, sources: Sequence[Source], target_seconds: int
 ) -> tuple[list[str], list[str]]:
@@ -962,7 +980,9 @@ class ContentGenerator:
     def generate(
         self, topic: str, sources: Sequence[Source], target_seconds: int = 30,
         news: Sequence[tuple[str, str]] = (), checks: Sequence[str] = (),
+        recent_titles: Sequence[str] = (), keep_title: str | None = None,
     ) -> GenerationResult:
+        """recent_titles: 최근 글 제목(같은 틀 피하기). keep_title: 발행 글 갱신 때 원래 제목(그대로 유지, 제목 검사 안 함)."""
         if not sources:
             raise GenerationError("근거 자료가 없습니다. 자료 없이 글을 쓰지 않습니다.")
         feedback: str | None = None
@@ -971,7 +991,8 @@ class ContentGenerator:
         draft: tuple[str, list[str]] | None = None
         for round_no in range(1, MAX_QUALITY_ROUNDS + 1):
             prompt = build_prompt(topic, sources, target_seconds, feedback=feedback, news=news,
-                                  previous=draft[0] if draft else None, checks=checks)
+                                  previous=draft[0] if draft else None, checks=checks,
+                                  recent_titles=recent_titles, keep_title=keep_title)
             raw, model = self._call_with_retry(prompt, models=self.blog_models)
             try:
                 content = MasterContent.model_validate_json(raw)
@@ -982,8 +1003,13 @@ class ContentGenerator:
             else:
                 problems, warnings = check_content(content, sources, target_seconds)
                 problems = problems + coverage_problems(topic, content, sources)
+                titles = [] if keep_title else title_problems(content.title)
+                # 마지막 회차에는 제목 때문에 글을 버리지 않는다(경고로 남겨 승인 때 사람이 봄)
+                problems = problems + (titles if round_no < MAX_QUALITY_ROUNDS else [])
                 if problems and all(p.startswith(NARRATION_PROBLEM) for p in problems):
                     content, problems, warnings = self._repair_shorts(content, sources, target_seconds)
+                if not problems and titles:
+                    warnings = [*warnings, f"{TITLE_WARNING}(자동 수정 실패): {content.title}"]
                 if not problems:
                     content, card_fixes = tidy_shorts_cards(content)
                     return GenerationResult(content, model, round_no, warnings, card_fixes)
@@ -1035,6 +1061,8 @@ class ContentGenerator:
         content, card_fixes = tidy_shorts_cards(content)
         _, after = check_content(content, sources, target_seconds)
         warnings = [w for w in after if needs_person(w)] + notes
+        if content.title == result.content.title:     # 생성 때 못 고친 제목 경고는 검토 뒤에도 남긴다
+            warnings += [w for w in result.warnings if w.startswith(TITLE_WARNING)]
         return GenerationResult(content, result.model, result.attempts, warnings,
                                 calc_check_note(content, sources) + fixes + trimmed + card_fixes)
 
@@ -1113,6 +1141,9 @@ class ContentGenerator:
                        target_seconds: int, topic: str = "") -> tuple[MasterContent | None, list[str]]:
         """검토 결과를 쓸 수 있으면 (글, []), 아니면 (None, 이유)."""
         candidate = outcome.content.model_copy(update={"slug": original.slug})
+        if candidate.title != original.title and title_problems(candidate.title) and not title_problems(original.title):
+            # 검수가 제목을 목차식으로 되돌리면 받지 않는다(숫자 고침은 지시문대로 제목 규칙을 지키며 하게 함)
+            candidate = candidate.model_copy(update={"title": original.title})
         problems, _ = check_content(candidate, sources, target_seconds)
         if problems and all(p.startswith(NARRATION_PROBLEM) for p in problems):
             # 대본 길이만 틀어졌으면 고친 글을 기준으로 대본 길이만 다시 맞춘다

@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import sqlite3
 import sys
 import time
 from datetime import datetime
@@ -16,6 +17,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from src import db  # noqa: E402
 from src.ai_generator import ContentGenerator  # noqa: E402
 from src.blog_html import render_blog_html  # noqa: E402
 from src.config import load_settings  # noqa: E402
@@ -50,8 +52,11 @@ def main() -> int:
 
     started = time.time()
     news_signals = [(n.published[5:16], n.title) for n in news]
+    # 실제 작업처럼 최근 글 제목을 함께 보낸다(같은 제목 틀 피하기). 장부는 읽기만 한다.
+    conn = sqlite3.connect(f"file:{settings.db_path}?mode=ro", uri=True) if settings.db_path.exists() else None
+    recent = db.recent_titles(conn) if conn else []
     result = ContentGenerator.from_settings(settings).generate(
-        args.topic, sources, args.seconds, news=news_signals)
+        args.topic, sources, args.seconds, news=news_signals, recent_titles=recent)
     elapsed = time.time() - started
 
     out = settings.data_dir / "dryrun" / datetime.now().strftime("%Y%m%d-%H%M%S")

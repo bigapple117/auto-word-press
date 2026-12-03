@@ -214,16 +214,19 @@ def gathered_usable(gathered: Any, topic: str, must_read: Sequence[str] = (),
 
 
 def make_content(svc: Services, topic: str, target_seconds: int, checks: Sequence[str] = (),
-                 must_read: Sequence[str] = (), gathered: dict | None = None) -> dict:
+                 must_read: Sequence[str] = (), gathered: dict | None = None,
+                 recent_titles: Sequence[str] = (), keep_title: str | None = None) -> dict:
     """must_read: 꼭 읽을 주소(근거 페이지가 바뀌어 자동 등록된 갱신이면 그 페이지). 검색 결과보다 앞에 둔다.
-    gathered: gather_sources 결과(재시도 때 저장해 둔 것). 없으면 새로 모은다."""
+    gathered: gather_sources 결과(재시도 때 저장해 둔 것). 없으면 새로 모은다.
+    recent_titles: 최근 글 제목(새 제목이 같은 틀을 피하게). keep_title: 발행 글 갱신이면 원래 제목(그대로 유지)."""
     if gathered is None:
         gathered = gather_sources(svc, topic, must_read)
     sources = sources_from(gathered["sources"])
     errors = list(gathered["errors"])
     news = [_News(**n) for n in gathered["news"]]
     result = svc.generator.generate(topic, sources, target_seconds,
-                                    news=[(n.published[5:16], n.title) for n in news], checks=checks)
+                                    news=[(n.published[5:16], n.title) for n in news], checks=checks,
+                                    recent_titles=recent_titles, keep_title=keep_title)
     # 발행 전 자동 검토: 자료와 다시 대조해 고치고, 사람에게는 끝내 판단 못 한 것만 넘긴다
     result = svc.generator.review(topic, sources, target_seconds, result)
     # 사실 확인: 문장마다 자료와 대조, 끝내 근거를 못 찾은 글은 아침 자동 발행에서 뺀다

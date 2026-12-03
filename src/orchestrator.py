@@ -83,7 +83,11 @@ class Orchestrator:
         cp = job["checkpoint"]
 
         if "content" not in cp:
-            checks = (refresh.target_of(job) or {}).get("checks") or ()   # 갱신이면 점검 장부의 '바뀔 항목'
+            target = refresh.target_of(job) or {}
+            checks = target.get("checks") or ()   # 갱신이면 점검 장부의 '바뀔 항목'
+            # 갱신은 원래 제목 유지(발행 글 제목을 바꾸면 검색 순위가 흔들림, 2026-12-03 결정), 새 글은 최근 제목과 다른 틀로
+            keep_title = (target.get("title") or "").strip() or None
+            recent = () if keep_title else db.recent_titles(self.conn, exclude_job_id=job_id)
             must_read = (auto_refresh.auto_info(job) or {}).get("urls") or ()   # 근거 변경 자동 갱신: 바뀐 페이지
             # 자료는 따로 저장해, Gemini가 바빠 다시 시도할 때 페이지 읽기·법령·최근 변경 확인을 반복하지 않는다
             gathered = cp.get("gathered")
@@ -91,7 +95,7 @@ class Orchestrator:
                 gathered = gather_sources(self.svc, job["topic"], must_read)
                 db.save_checkpoint(self.conn, job_id, "gathered", gathered)
             cp["content"] = make_content(self.svc, job["topic"], seconds, checks=checks, must_read=must_read,
-                                         gathered=gathered)
+                                         gathered=gathered, recent_titles=recent, keep_title=keep_title)
             db.save_checkpoint(self.conn, job_id, "content", cp["content"])
             db.clear_checkpoint(self.conn, job_id, ("gathered", "news_gate"))   # 글에 자료가 함께 저장되므로 비움
             cp.pop("news_gate", None)                                         # 글이 바뀌었으니 뉴스 주제 판정도 새로

@@ -93,7 +93,8 @@ class ActionLink(BaseModel):
 
 
 class MasterContent(BaseModel):
-    title: str = Field(description="블로그 제목 25~45자, 핵심 검색어를 앞쪽에. '총정리'·'한눈에' 같은 상투어 금지")
+    title: str = Field(description="블로그 제목 25~45자. 제도 이름을 앞에, 뒤에는 [제목 규칙]대로 "
+                       "이 글만의 구체적인 핵심(금액·기한·놓치는 조건 등) 하나. '대상과 신청 방법' 같은 목차식 나열·'총정리' 금지")
     slug: str = Field(description="주소용 이름. 주제를 영어 단어로 옮겨 영문 소문자·숫자·하이픈만 쓴다(한글 금지). 연도 숫자는 넣지 않는다(해가 바뀌어도 같은 주소로 고쳐 쓰기 때문). 예: year-end-tax-preview")
     meta_description: str = Field(description="검색 결과 설명 80~150자")
     focus_keyword: str = Field(description="핵심 검색어 하나")

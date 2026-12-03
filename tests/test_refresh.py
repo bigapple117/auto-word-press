@@ -559,9 +559,11 @@ def test_refresh_process_passes_target_checks_to_make_content_and_generate(env, 
     seen = []
     orig_generate = svc.generator.generate
 
-    def spy_generate(topic, sources, seconds, news=(), checks=()):
+    def spy_generate(topic, sources, seconds, news=(), checks=(), recent_titles=(), keep_title=None):
         seen.append(list(checks))
-        return orig_generate(topic, sources, seconds, news=news, checks=checks)
+        assert keep_title and not recent_titles   # 갱신은 원래 제목 유지, 최근 제목 안 보냄
+        return orig_generate(topic, sources, seconds, news=news, checks=checks,
+                             recent_titles=recent_titles, keep_title=keep_title)
 
     monkeypatch.setattr(svc.generator, "generate", spy_generate)
     assert orch.run_once() == job_id

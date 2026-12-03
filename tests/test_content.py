@@ -1371,3 +1371,67 @@ def test_period_ends_stops_at_next_field():
     text = "신청기간: 2026. 2. 25.(수) ~ 2026. 6. 30.(화) *지역별 선착순 ○ 사용기간: 발급일 ~ 2026. 12. 31.(목)"
     assert _period_ends([text], t) == set()   # 사용 마감(12. 31.)을 신청 마감으로 보지 않음
     assert _period_ends(["신청기간 2026.11.24 ~ 2027.1.7 사용기간 ~ 2027.12.31"], t) == {(1, 7)}
+
+
+# ---------- 제목 규칙(2026-12-03): 목차식 나열 제목을 다시 쓰게, 최근 제목·원래 제목 전달 ----------
+from src.ai_generator import title_problems  # noqa: E402
+
+
+def test_title_problems_flags_generic_listing_only():
+    assert title_problems("소상공인 정책자금 지원 대상 자격 조건과 신청 방법")
+    assert title_problems("통신비 감면 대상과 신청방법")              # 2개 + 숫자 없음, 붙여 쓴 말도
+    assert not title_problems("ISA 계좌 비과세 대상과 200만·400만 원 한도 기준")   # 2개라도 숫자 있으면 통과
+    assert not title_problems("국가건강검진 대상자 확인과 12월 31일 검진 기한")
+    assert not title_problems("국민연금 조기수령, 1년 당길 때마다 줄어드는 금액")
+
+
+def test_generic_title_rewritten_with_feedback():
+    bad = good_data()
+    bad["title"] = "근로장려금 신청 대상 자격 조건과 신청 방법 정리"
+    gen, client = make_gen([json.dumps(bad), json.dumps(good_data())])
+    r = gen.generate("근로장려금", SOURCES, 45)
+    assert r.attempts == 2 and r.content.title == good_data()["title"]
+    assert "어느 글에나 붙는 말" in client.calls[1][1]
+
+
+def test_generic_title_only_on_last_round_becomes_warning():
+    bad = good_data()
+    bad["title"] = "근로장려금 신청 대상 자격 조건과 신청 방법 정리"
+    gen, client = make_gen([json.dumps(bad)] * 3)
+    r = gen.generate("근로장려금", SOURCES, 45)
+    assert r.attempts == 3 and any("목차식 나열" in w for w in r.warnings)
+
+
+def test_kept_title_is_not_checked_and_prompt_says_keep():
+    bad = good_data()
+    bad["title"] = "근로장려금 신청 대상 자격 조건과 신청 방법 정리"
+    gen, client = make_gen([json.dumps(bad)])
+    r = gen.generate("근로장려금", SOURCES, 45, keep_title=bad["title"], recent_titles=["다른 글 제목"])
+    assert r.attempts == 1
+    prompt = client.calls[0][1]
+    assert "[원래 제목 - 그대로 쓴다]" in prompt and "[최근 제목" not in prompt
+
+
+def test_recent_titles_in_prompt():
+    p = build_prompt("근로장려금", SOURCES, 45, recent_titles=["A 대상과 신청 방법", "B 자격과 지급액"])
+    assert "[최근 제목" in p and "- B 자격과 지급액" in p
+    assert "[최근 제목" not in build_prompt("근로장려금", SOURCES, 45)
+
+
+def _review_json(content):
+    return json.dumps({"fixes": [], "unresolved": [], "content": content})
+
+
+def test_review_keeps_title_warning_and_blocks_generic_title():
+    bad = good_data()
+    bad["title"] = "근로장려금 신청 대상 자격 조건과 신청 방법 정리"
+    gen, _ = make_gen([json.dumps(bad)] * 3 + [_review_json(bad)])
+    r = gen.review("근로장려금", SOURCES, 45, gen.generate("근로장려금", SOURCES, 45))
+    assert any(w.startswith("제목이 목차식 나열") for w in r.warnings)
+
+    good = good_data()
+    good["title"] = "근로장려금, 단독가구 최대 165만 원 받는 소득 기준"
+    reviewed = dict(good, title="근로장려금 신청 대상 자격 조건과 신청 방법 정리")
+    gen, _ = make_gen([json.dumps(good), _review_json(reviewed)])
+    r = gen.review("근로장려금", SOURCES, 45, gen.generate("근로장려금", SOURCES, 45))
+    assert r.content.title == good["title"]

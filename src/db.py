@@ -197,6 +197,17 @@ def list_jobs(
     return [_row_to_dict(r) for r in rows]
 
 
+def recent_titles(conn: sqlite3.Connection, limit: int = 20,
+                  exclude_job_id: int | None = None) -> list[str]:
+    """최근에 쓴 글 제목(발행·승인 대기, 최신순). 새 글 제목이 같은 틀을 반복하지 않게 AI에 보여 준다."""
+    rows = conn.execute(
+        "SELECT title FROM jobs WHERE status IN ('awaiting_approval', 'publishing', 'published')"
+        " AND title IS NOT NULL AND trim(title) != '' AND id IS NOT ? ORDER BY id DESC LIMIT ?",
+        (exclude_job_id, limit),
+    ).fetchall()
+    return [r[0] for r in rows]
+
+
 def used_blog_media_ids(conn: sqlite3.Connection, exclude_job_id: int | None = None) -> set[int]:
     """다른 작업들이 블로그 사진으로 고른 사진 번호(Pixabay). 새 글에서 같은 사진을 피하는 데 쓴다."""
     used: set[int] = set()
