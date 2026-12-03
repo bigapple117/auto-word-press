@@ -1158,3 +1158,4 @@
 - 분류 나누기 뒤 자동 임시 글 4편(365·368·370·372)은 새 분류를 맞게 고름 확인. 나누기 전에 분류가 정해진 2편 이동: 346 국민연금 출산크레딧 → 연금·노후, 354 한부모 아동양육비(대기) → 출산·육아. 이전 값 backups/categories-20261203-two-posts.json.
 - 홈 시안 v2(deploy/wp/preview/home-v2.css): ③ 대표 글 아래 간격 56→약 43px(얇은 선 포함) ④ 759px 이하 최신 글 목록형(왼쪽 분류·날짜·제목, 오른쪽 92px 정사각 사진, 요약 숨김; 카드 높이 311→113px) ⑤ 검색 버튼 테두리 제거(누르는 크기 44px 유지).
 - 미리보기: 임시 mu-plugin jalcheck-preview.php + jalcheck-preview-home-v2.css를 서버 mu-plugins에 둠. https://jalcheck.com/?jc_preview=home-v2 에서만 CSS 추가(noindex). 승인되면 jc-site.css에 합쳐 apply_site_css.py 후 서버의 두 preview 파일 삭제, 거절돼도 두 파일 삭제.
+- 적용(사용자 "ㅇ"): 시안 CSS를 jc-site.css에 합쳐 apply_site_css.py 실행(백업 ~/backups/2026-12-03-site-css/). 휴대폰(759px 이하)에서는 분류·검색 페이지도 같은 목록형(같은 jc-home jc-list 클래스). PC 1280px·태블릿 768px 카드형 그대로 확인. 서버 preview 파일 2개 삭제(백업 ~/backups/2026-12-03-home-preview/). Cloudflare에 옛 시안 CSS가 잠시 캐시로 남을 수 있으나 어디서도 불러오지 않아 무해(원본은 404).
