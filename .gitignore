@@ -7,3 +7,6 @@ __pycache__/
 *.pyc
 data/
 backups/
+
+# 서비스 계정 키 등 비밀 파일
+secrets/
