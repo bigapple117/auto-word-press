@@ -1202,4 +1202,4 @@
 - 왜: Flex 성공은 12-01~12-04 글 작업 39번 중 4번(시험 요청 69번 중 3번, data/flex_log.csv). 실제 반값 청구 여부는 AI Studio 화면이 아니면 못 봤음 → 서버에서 직접 조회하도록.
 - 설정: 결제 계정 01BD6B-… → 결제 내보내기 → BigQuery '일일 비용 세부정보'(표준 사용량 비용) → 프로젝트 gen-lang-client-0069015358(word-press, Gemini 키 프로젝트), 데이터 세트 billing_export(US). 서비스 계정 jalcheck-reader@jalcheck.iam.gserviceaccount.com에 이 프로젝트의 BigQuery 데이터 뷰어·작업 사용자 역할.
 - 확인(12-04 KST 저녁): 서비스 계정으로 데이터 세트 목록 200, 표 0개(첫 데이터는 몇 시간~하루 뒤), 쿼리 실행 200. 조회는 .venv google-auth + BigQuery REST(새 라이브러리 설치 없음).
-- 남은 일: 표(gcp_billing_export_v1_…)가 생기면 Gemini API SKU별 금액을 뽑아 Flex 할인 SKU·단가가 일반의 절반인지 확인 → 글 1편당 비용 계산. 지난 사용분 소급 여부도 그때 확인.
+- 남은 일(12-05 10:00 KST 예약 4d6fb3, 옛 de24d3 대체): 표(gcp_billing_export_v1_…)가 생기면 Gemini API SKU별 금액을 뽑아 Flex 할인 SKU·단가가 일반의 절반인지 확인 → 글 1편당 비용 계산. 지난 사용분 소급 여부도 그때 확인.
