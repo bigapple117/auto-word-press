@@ -1197,3 +1197,9 @@
   * 결과 확인: 옵션 jalcheck_indexnow_last(시각·주소·naver/bing 응답 코드). 확인 명령: cd /var/www/html && sudo -u www-data php -r 'require "wp-load.php"; print_r(get_option("jalcheck_indexnow_last"));'
 - 검증: 기존 공개 글 61편+홈 62개 첫 일괄 알림 → 네이버 200·빙 202(접수). 자동 경로(상태 변화 → 대기열 → wp-cron) 실제 실행 네이버 200·빙 200. 같은 글 수정 2번 → 1번만, 휴지통 잘린 slug → 원래 주소, 비밀번호 글 0건, 키 주소 200·다른 32자 주소 404, 홈·사이트맵 200.
 - 남은 일(사용자 "ㅇ": 12-24 20:13 예약 df18c8 "잘체크 제목 변경 효과 비교 + 네이버 수집 확인"에 합침, 옛 예약 3e8dc6 취소): 서버 기록에서 네이버 로봇(Yeti)이 글 본문을 가져가는지, 네이버 검색 유입(search.naver.com 리퍼러)이 생기는지 확인(사용자 캡처 불필요). 빙은 웹마스터 도구 등록 없이도 접수됨(등록은 선택).
+
+## 2026-12-04 Gemini 요금 내역 BigQuery 내보내기 연결 — 지시: 사용자("1", Flex 할인 실제 반영을 직접 확인하려고) / 작업: 사용자(콘솔 설정)·Claude(오라클2, 연결 확인)
+- 왜: Flex 성공은 12-01~12-04 글 작업 39번 중 4번(시험 요청 69번 중 3번, data/flex_log.csv). 실제 반값 청구 여부는 AI Studio 화면이 아니면 못 봤음 → 서버에서 직접 조회하도록.
+- 설정: 결제 계정 01BD6B-… → 결제 내보내기 → BigQuery '일일 비용 세부정보'(표준 사용량 비용) → 프로젝트 gen-lang-client-0069015358(word-press, Gemini 키 프로젝트), 데이터 세트 billing_export(US). 서비스 계정 jalcheck-reader@jalcheck.iam.gserviceaccount.com에 이 프로젝트의 BigQuery 데이터 뷰어·작업 사용자 역할.
+- 확인(12-04 KST 저녁): 서비스 계정으로 데이터 세트 목록 200, 표 0개(첫 데이터는 몇 시간~하루 뒤), 쿼리 실행 200. 조회는 .venv google-auth + BigQuery REST(새 라이브러리 설치 없음).
+- 남은 일: 표(gcp_billing_export_v1_…)가 생기면 Gemini API SKU별 금액을 뽑아 Flex 할인 SKU·단가가 일반의 절반인지 확인 → 글 1편당 비용 계산. 지난 사용분 소급 여부도 그때 확인.
