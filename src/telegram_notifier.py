@@ -39,6 +39,9 @@ _TOPIC_CALLBACK = re.compile(r"^([tm]):(\d{1,12}):([0-9a-f]{16})$")
 TOPIC_ACTIONS = {"t": "register", "m": "more"}
 # 다음 승인 대기 글 보기: n=방금 처리한 작업 번호(그다음 번호부터 찾는다)
 _NEXT_CALLBACK = re.compile(r"^n:(\d{1,12}):([0-9a-f]{16})$")
+# 오래 멈췄던 글의 제도 변경 확인 질문(api_pause): s:k/l/x(그대로 쓰기/나중에/취소):작업:질문 번호:서명
+_STALE_CALLBACK = re.compile(r"^s:([klx]):(\d{1,12}):([0-9a-f]{8}):([0-9a-f]{16})$")
+STALE_ACTIONS = {"k": "keep", "l": "later", "x": "cancel"}
 TITLE_MAX, SUMMARY_MAX, WARNING_MAX, WARNINGS_MAX = 200, 500, 300, 8
 TOPIC_MESSAGE_MAX = 3900           # 텔레그램 한 메시지 4096자 한도보다 여유 있게
 MAX_VIDEO_BYTES = 49_000_000        # 봇 API 업로드 한도 50MB
@@ -91,6 +94,17 @@ class NextAction:
     callback_id: str
     message_id: int | None
     action: str = "next"
+
+
+@dataclass(frozen=True)
+class StaleAction:
+    """오래 멈췄던 글의 제도 변경 확인 질문 버튼: keep(그대로 쓰기) / later(나중에) / cancel(취소)."""
+    job_id: int
+    choice: str
+    nonce: str
+    callback_id: str
+    message_id: int | None
+    action: str = "stale"
 
 
 @dataclass(frozen=True)
@@ -195,6 +209,43 @@ class TelegramNotifier:
         if not hmac.compare_digest(sig, self._sign(f"{code}:{ref}")):
             return None
         return TOPIC_ACTIONS[code], int(ref)
+
+    def stale_callback(self, code: str, job_id: int, nonce: str) -> str:
+        payload = f"s:{code}:{int(job_id)}:{nonce}"
+        return f"{payload}:{self._sign(payload)}"          # 최대 약 42바이트(한도 64)
+
+    def parse_stale_callback(self, data: str) -> tuple[int, str, str] | None:
+        """(작업 번호, 답, 질문 번호). 형식이 틀리거나 서명이 안 맞으면 None."""
+        m = _STALE_CALLBACK.fullmatch(data or "")
+        if not m:
+            return None
+        code, job, nonce, sig = m.groups()
+        if not hmac.compare_digest(sig, self._sign(f"s:{code}:{job}:{nonce}")):
+            return None
+        return int(job), STALE_ACTIONS[code], nonce
+
+    def send_stale_question(self, job_id: int, topic: str, paused_days: int, changes: Sequence[str],
+                            check_failed: bool) -> str:
+        """오래 멈췄던 글을 다시 쓰기 전에 묻는다. 돌려준 값: 질문 번호(nonce, 장부에 저장해 지난 버튼을 거름)."""
+        nonce = secrets.token_hex(4)
+        lines = [f"<b>[작업 {int(job_id)}] {int(paused_days)}일 멈췄던 글, 다시 쓰기 전 확인</b>",
+                 html.escape(topic[:100]), ""]
+        if changes:
+            lines.append("멈춘 사이 보도된 제도 변경:")
+            lines += [f"- {html.escape(c[:200])}" for c in list(changes)[:5]]
+        if check_failed:
+            lines.append("최근 제도 변경 확인이 실패해 바뀐 내용이 있는지 모릅니다.")
+        lines += ["", "그대로 쓰기: 원래 순서대로 지금 씀(확정된 변경은 글에 반영, 논의 중인 것은 안 씀)",
+                  f"나중에: 대기에서 빼 둠(다시 쓰려면 Claude에게 '{int(job_id)}번 다시 써 줘')",
+                  "답하기 전까지 이 글은 대기 자리 하나를 차지하고, 뒤 글은 계속 씁니다."]
+        keyboard = {"inline_keyboard": [[
+            {"text": "그대로 쓰기", "callback_data": self.stale_callback("k", job_id, nonce)},
+            {"text": "나중에", "callback_data": self.stale_callback("l", job_id, nonce)},
+            {"text": "취소", "callback_data": self.stale_callback("x", job_id, nonce)},
+        ]]}
+        self._call("sendMessage", json={"chat_id": self.chat_id, "text": "\n".join(lines), "parse_mode": "HTML",
+                                        "disable_web_page_preview": True, "reply_markup": keyboard})
+        return nonce
 
     def parse_next_callback(self, data: str) -> int | None:
         m = _NEXT_CALLBACK.fullmatch(data or "")
@@ -411,13 +462,13 @@ class TelegramNotifier:
     # ----- 받기 -----
     def poll_decisions(self, offset: int | None,
                        wait_seconds: int = 25
-                       ) -> tuple[list[Decision | TopicAction | NextAction | RefreshCommand], int | None]:
+                       ) -> tuple[list[Decision | TopicAction | NextAction | RefreshCommand | StaleAction], int | None]:
         """버튼 응답과 '갱신 80' 글자 명령을 가져온다. (결정 목록, 다음 offset). 우리 대화방·우리 서명이 아닌 것은 버린다."""
         params: dict[str, Any] = {"timeout": wait_seconds, "allowed_updates": ["callback_query", "message"]}
         if offset is not None:
             params["offset"] = offset
         updates = self._call("getUpdates", timeout=wait_seconds + 15, json=params)
-        decisions: list[Decision | TopicAction | NextAction | RefreshCommand] = []
+        decisions: list[Decision | TopicAction | NextAction | RefreshCommand | StaleAction] = []
         next_offset = offset
         for u in updates:
             next_offset = int(u["update_id"]) + 1
@@ -434,6 +485,10 @@ class TelegramNotifier:
                 after = self.parse_next_callback(cq.get("data", ""))
                 if after is not None:
                     decisions.append(NextAction(after, cq.get("id", ""), msg.get("message_id")))
+                    continue
+                stale = self.parse_stale_callback(cq.get("data", ""))
+                if stale:
+                    decisions.append(StaleAction(stale[0], stale[1], stale[2], cq.get("id", ""), msg.get("message_id")))
                     continue
                 topic = self.parse_topic_callback(cq.get("data", ""))
                 if topic:

@@ -918,6 +918,13 @@ class ContentGenerator:
         kwargs.setdefault("cache", settings.gemini_cache)
         return cls(client, settings.gemini_model, **kwargs)
 
+    def probe(self) -> None:
+        """Gemini 계정이 다시 쓸 수 있는지 아주 짧은 요청으로 확인한다(api_pause: 지출 한도 등으로 멈춘 동안 1시간마다).
+        일반 요금·출력 몇 토큰이라 비용은 거의 없다. 실패하면 예외 그대로."""
+        self.client.models.generate_content(
+            model=self.models[0], contents="1+1=? 숫자만",
+            config=types.GenerateContentConfig(max_output_tokens=20))
+
     def _call(self, model: str, prompt: str, schema: type = MasterContent,
               system: str = SYSTEM_INSTRUCTION, flex: bool | None = None, cache_name: str | None = None) -> str:
         """flex: None이면 self.flex를 따른다. 사용자가 텔레그램에서 바로 기다리는 짧은 요청은 False.

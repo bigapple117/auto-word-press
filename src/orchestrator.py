@@ -32,9 +32,9 @@ from src.content_schema import MasterContent
 from src.pipeline import (PipelineError, Services, gather_sources, gathered_usable, job_dir, make_content,
                           make_draft, make_tts, make_video,
                           pick_media, request_approval, sources_from)
-from src import auto_refresh, daily_guard, freshness, news_gate, refresh, source_watch, topic_service
+from src import api_pause, auto_refresh, daily_guard, freshness, news_gate, refresh, source_watch, topic_service
 from src.daily_guard import DailyGuard
-from src.telegram_notifier import Decision, NextAction, RefreshCommand, TelegramError, TopicAction
+from src.telegram_notifier import Decision, NextAction, RefreshCommand, StaleAction, TelegramError, TopicAction
 from src.wp_client import WPError
 from src.youtube_kit import MAX_REPORTED_NUMBERS, build_upload_kit, numbers_missing_from_post
 
@@ -46,8 +46,13 @@ BUSY_GIVE_UP_SECONDS = 12 * 60 * 60        # 한 작업이 처음 바빠진 뒤 
 POLL_WAIT_SECONDS = 25
 BOTTOM_CHECK_SECONDS = 5                   # 맨 아래 다음 글 버튼 확인 주기
 NEXT_DEBOUNCE_SECONDS = 3.0                # [다음 글]을 이 안에 또 누르면 실수(두 번 눌림)로 보고 무시
-NAMES = {"publish": "발행", "force": "발행", "hold": "보류", "cancel": "취소", "register": "주제 등록", "more": "새 후보",
+HOLD_CHECK_SECONDS = 10 * 60               # 제도 변경 확인 질문에 답이 없는지 보는 간격
+NAMES = {"stale": "확인", "publish": "발행", "force": "발행", "hold": "보류", "cancel": "취소", "register": "주제 등록", "more": "새 후보",
          "next": "다음 글"}
+
+
+class _HeldForCheck(Exception):
+    """오래 멈췄던 글에 최근 제도 변경이 보여 사용자에게 물었다(작업은 대기열에 답을 기다리며 남음)."""
 
 
 # 버튼 처리(발행 결과·업로드 안내처럼 메시지를 잇달아 보냄) 중에는 맨 아래 버튼을 끼워 넣지 않는다
@@ -67,6 +72,9 @@ class Orchestrator:
         self._unrecorded: dict[int, str] = {}     # 실패 기록에 실패한 작업 → 다음 작업 전에 다시 기록
         self._last_next = -1e9                     # 마지막 [다음 글] 처리 시각(연달아 두 번 눌림 막기)
         self.news_checker = news_gate.Checker()   # 뉴스 주제 글 다른 회사 AI 확인(테스트에서 바꿔 끼움)
+        self.pause = api_pause.PauseState(services.settings.data_dir)   # Gemini 계정 오류로 멈춤(파일, 재시작해도 유지)
+        self._next_probe = 0.0                    # 멈춘 동안 다음 확인 시각
+        self._next_hold_check = 0.0               # 제도 변경 확인 질문 다시 알림을 볼 시각
 
     # ---------- 작업 처리 ----------
     def _advance(self, job_id: int, status: str) -> None:
@@ -94,6 +102,8 @@ class Orchestrator:
             if not gathered_usable(gathered, job["topic"], must_read):
                 gathered = gather_sources(self.svc, job["topic"], must_read)
                 db.save_checkpoint(self.conn, job_id, "gathered", gathered)
+            if api_pause.stale(cp.get("paused_at")) and "stale_ok" not in cp:
+                self._stale_gate(job, gathered)   # 7일 넘게 멈췄던 글: 바뀐 제도가 보이면 묻고 멈춤(_HeldForCheck)
             cp["content"] = make_content(self.svc, job["topic"], seconds, checks=checks, must_read=must_read,
                                          gathered=gathered, recent_titles=recent, keep_title=keep_title)
             db.save_checkpoint(self.conn, job_id, "content", cp["content"])
@@ -167,6 +177,9 @@ class Orchestrator:
                 self._record_failure(job, exc)
         if self.clock() < self.busy_until:
             return None
+        if not self._api_ready():
+            return None
+        self._remind_holds()
         job = db.claim_next(self.conn)
         if job is None:
             return None
@@ -174,12 +187,143 @@ class Orchestrator:
             self.process(job)
             self._busy_notified = False
             self._busy_since.pop(job["id"], None)
+            self._resumed_ok()
+        except _HeldForCheck:
+            self._resumed_ok()
         except ModelBusyError as exc:
             if not self._requeue_busy(job, exc):
                 self._record_failure(job, exc)
         except Exception as exc:  # noqa: BLE001 - 어떤 실패든 장부에 남기고 알린다
-            self._record_failure(job, exc)
+            if api_pause.is_account_block(exc):
+                self._pause_for_account(job, exc)
+            else:
+                self._record_failure(job, exc)
+                self._resumed_ok()
         return job["id"]
+
+    # ---------- Gemini 계정 오류 일시정지(api_pause, 2026-12-05 사용자 결정) ----------
+    def _api_ready(self) -> bool:
+        """멈춘 상태가 아니면 True. 멈춘 동안은 PAUSE_CHECK_SECONDS마다 짧은 확인 요청을 보내 풀렸는지 본다."""
+        state = self.pause.load()
+        if not state or state.get("resumed_at"):
+            return True
+        if self.clock() < self._next_probe:
+            return False
+        self._next_probe = self.clock() + api_pause.PAUSE_CHECK_SECONDS
+        probe = getattr(self.svc.generator, "probe", None)
+        try:
+            if probe:
+                probe()
+        except Exception as exc:  # noqa: BLE001 - 계정 오류만 '아직 멈춤', 혼잡 등은 계정은 정상이라 다시 시작
+            if api_pause.is_account_block(exc):
+                log.info("Gemini 아직 막힘(일시정지 유지): %s", exc)
+                self._remind_pause()
+                return False
+            log.warning("확인 요청이 계정 오류가 아닌 이유로 실패, 다시 시작: %s", exc)
+        if self.pause.mark_resumed():
+            since = api_pause.parse_time(state.get("since"))
+            hours = int((api_pause._now() - since).total_seconds() // 3600) if since else 0
+            waiting = [j for j in db.list_jobs(self.conn, status="queued", limit=500)
+                       if "stale_hold" not in j["checkpoint"]]
+            first = min((j["id"] for j in waiting), default=None)
+            self._notify(f"[다시 시작] Gemini가 다시 정상입니다(약 {hours}시간 멈춤). "
+                         + (f"멈췄던 글 {len(waiting)}편을 {first}번부터 순서대로 이어서 씁니다. " if waiting else "")
+                         + f"{api_pause.STALE_AFTER.days}일 넘게 멈췄던 글은 최근 제도 변경을 먼저 확인하고, "
+                           "바뀐 내용이 있을 때만 따로 묻습니다.")
+        return True
+
+    def _resumed_ok(self) -> None:
+        """다시 시작한 뒤 작업 하나가 계정 오류 없이 끝났으면 멈춤 기록을 지운다."""
+        state = self.pause.load()
+        if state and state.get("resumed_at"):
+            self.pause.clear()
+            log.info("Gemini 일시정지 끝(작업이 정상 진행됨)")
+
+    def _remind_pause(self) -> None:
+        state = self.pause.due_reminder()
+        if not state:
+            return
+        since = api_pause.parse_time(state.get("since"))
+        days = (api_pause._now() - since).days if since else 0
+        self._notify(f"[일시정지 계속] Gemini 계정 오류로 글쓰기가 {days}일째 멈춰 있습니다(1시간마다 확인 중). "
+                     "월 지출 한도라면 다음 달 크레딧이 들어오거나 한도를 올리면 저절로 이어서 씁니다.\n"
+                     f"마지막 오류: {str(state.get('error', ''))[:300]}")
+
+    def _pause_for_account(self, job: dict[str, Any], exc: Exception) -> None:
+        """다음 작업도 똑같이 실패할 계정 오류: 실패로 끝내지 않고 대기열로 되돌린 뒤 실행기 전체를 멈춘다."""
+        message = f"{exc.__class__.__name__}: {exc}"[:500]
+        self._busy_since.pop(job["id"], None)
+        try:
+            requeued = db.requeue_paused(self.conn, job["id"], f"Gemini 계정 오류로 일시정지(1시간마다 확인): {message[:200]}",
+                                         api_pause._iso(api_pause._now()))
+        except Exception:  # noqa: BLE001
+            log.exception("작업 %s번 일시정지 기록 실패", job["id"])
+            requeued = False
+        if not requeued:                      # 제작 단계가 아니었음 → 보통 실패로
+            self._record_failure(job, exc)
+            return
+        log.error("작업 %s번: Gemini 계정 오류로 일시정지", job["id"], exc_info=exc)
+        self._next_probe = self.clock() + api_pause.PAUSE_CHECK_SECONDS
+        if not self.pause.start(message, job["id"]):
+            self._remind_pause()              # 이미 멈춘 상태(확인 요청은 되는데 글쓰기는 막힘 등): 하루 한 번만 알림
+        else:
+            self._notify(f"[일시정지] Gemini가 계정 오류로 글을 못 씁니다(월 지출 한도·권한·키 문제). "
+                         f"작업 {job['id']}번({job['topic']})부터 실패로 끝내지 않고 대기열에 그대로 두었습니다. "
+                         "1시간마다 확인해 풀리면 멈춘 글부터 번호 순서대로 이어서 씁니다. 따로 하실 일은 없습니다.\n"
+                         f"오류: {message[:300]}")
+
+    def _stale_gate(self, job: dict[str, Any], gathered: dict) -> None:
+        """7일 넘게 멈췄던 글: 새로 모은 자료의 최근 변경(확정·논의 중)이 없으면 그대로 진행,
+        있거나 확인이 실패했으면 텔레그램으로 묻고 답을 기다린다."""
+        changes, failed = api_pause.found_changes(gathered)
+        now = api_pause._iso(api_pause._now())
+        if not changes and not failed:
+            db.save_checkpoint(self.conn, job["id"], "stale_ok", {"at": now, "by": "auto"})
+            job["checkpoint"]["stale_ok"] = {"at": now, "by": "auto"}
+            return
+        since = api_pause.parse_time(job["checkpoint"].get("paused_at"))
+        days = (api_pause._now() - since).days if since else 0
+        hold = {"days": days, "changes": changes[:5], "failed": failed}
+        try:
+            hold.update(nonce=self.svc.telegram.send_stale_question(job["id"], job["topic"], days, changes, failed),
+                        asked=now)
+        except Exception as exc:  # noqa: BLE001 - 텔레그램이 잠깐 안 돼도 글을 실패로 끝내지 않고, 곧 다시 묻는다
+            log.warning("작업 %s번 확인 질문 보내기 실패(곧 다시 보냄): %s", job["id"], exc)
+            hold.update(nonce="", asked="2000-01-01T00:00:00+00:00")
+            self._next_hold_check = 0.0
+        if not db.hold_for_check(self.conn, job["id"], hold, "멈춘 사이 제도 변경 확인: 텔레그램 답 대기"):
+            raise RuntimeError("제도 변경 확인 대기로 바꾸지 못했습니다")
+        log.info("작업 %s번: %s일 멈췄던 글, 제도 변경 확인 질문 보냄", job["id"], days)
+        raise _HeldForCheck()
+
+    def _remind_holds(self) -> None:
+        """제도 변경 확인 질문에 REMIND_HOURS 넘게 답이 없으면 질문을 새로 보낸다(대기 자리를 계속 차지하므로)."""
+        if self.clock() < self._next_hold_check:
+            return
+        self._next_hold_check = self.clock() + HOLD_CHECK_SECONDS
+        now = api_pause._now()
+        for job in db.held_jobs(self.conn):
+            hold = job["checkpoint"]["stale_hold"]
+            asked = api_pause.parse_time(hold.get("asked"))
+            if asked and (now - asked).total_seconds() < api_pause.REMIND_HOURS * 3600:
+                continue
+            try:
+                nonce = self.svc.telegram.send_stale_question(job["id"], job["topic"], int(hold.get("days") or 0),
+                                                              hold.get("changes") or [], bool(hold.get("failed")))
+            except Exception as exc:  # noqa: BLE001 - 다음 확인 때 다시
+                log.warning("작업 %s번 확인 질문 다시 보내기 실패: %s", job["id"], exc)
+                continue
+            db.save_checkpoint(self.conn, job["id"], "stale_hold", {**hold, "nonce": nonce, "asked": api_pause._iso(now)})
+
+    def handle_stale(self, a: StaleAction) -> str:
+        """제도 변경 확인 질문의 버튼."""
+        if not db.resolve_hold(self.conn, a.job_id, a.nonce, a.choice):
+            return "지난 질문이거나 이미 처리했습니다. 가장 최근 질문의 버튼을 눌러 주세요"
+        notes = {"keep": "그대로 쓰기로 했습니다. 원래 순서대로 씁니다",
+                 "later": f"나중에 쓰기로 빼 두었습니다. 다시 쓰려면 Claude에게 '{a.job_id}번 다시 써 줘'라고 하세요",
+                 "cancel": "취소했습니다"}
+        self.svc.telegram.mark_done(a.message_id, f"[작업 {a.job_id}] {notes[a.choice]}.")
+        return notes[a.choice]
 
     def _record_failure(self, job: dict[str, Any], exc: Exception) -> None:
         log.error("작업 %s번 실패", job["id"], exc_info=exc)
@@ -598,6 +742,8 @@ class Orchestrator:
                     note = self.handle_next(d)
                 elif isinstance(d, TopicAction):
                     note = self.handle_topic(d)
+                elif isinstance(d, StaleAction):
+                    note = self.handle_stale(d)
                 else:
                     note = self.handle_decision(d)
             except Exception as exc:  # noqa: BLE001 - 버튼 하나의 실패가 수신을 멈추지 않게

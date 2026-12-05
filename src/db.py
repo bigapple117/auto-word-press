@@ -226,7 +226,8 @@ def claim_next(conn: sqlite3.Connection) -> dict[str, Any] | None:
     """가장 오래된 대기 작업을 가져가 첫 단계(generating)로 바꾼다. 없으면 None."""
     with _write(conn):
         row = conn.execute(
-            "SELECT id FROM jobs WHERE status = 'queued' ORDER BY id LIMIT 1"
+            "SELECT id FROM jobs WHERE status = 'queued' AND json_extract(checkpoint, '$.stale_hold') IS NULL "
+            "ORDER BY id LIMIT 1"   # 제도 변경 확인 질문에 답을 기다리는 작업(stale_hold)은 건너뜀
         ).fetchone()
         if row is None:
             return None
@@ -394,6 +395,74 @@ def requeue_busy(conn: sqlite3.Connection, job_id: int, note: str) -> bool:
             (note, _now(), job_id),
         )
         return cur.rowcount == 1
+
+
+def requeue_paused(conn: sqlite3.Connection, job_id: int, note: str, paused_at: str) -> bool:
+    """Gemini 계정 오류(지출 한도 등)로 멈춘 제작 중 작업을 대기열로 되돌린다(api_pause).
+    처음 멈춘 시각(paused_at)은 체크포인트에 한 번만 남긴다(다시 시작할 때 오래 멈췄는지 보려고).
+    제작 단계가 아니면 아무것도 바꾸지 않고 False."""
+    running = ", ".join(repr(s) for s in RUNNING_STATUSES)
+    with _write(conn):
+        row = conn.execute(f"SELECT checkpoint FROM jobs WHERE id = ? AND status IN ({running})", (job_id,)).fetchone()
+        if row is None:
+            return False
+        cp = json.loads(row["checkpoint"])
+        cp.setdefault("paused_at", paused_at)
+        conn.execute("UPDATE jobs SET status = 'queued', error = ?, checkpoint = ?, updated_at = ? WHERE id = ?",
+                     (note, json.dumps(cp, ensure_ascii=False), _now(), job_id))
+        return True
+
+
+def hold_for_check(conn: sqlite3.Connection, job_id: int, hold: dict[str, Any], note: str) -> bool:
+    """오래 멈췄던 글에 최근 제도 변경이 보여 사용자에게 묻는 동안: 대기열에 두되 가져가지 않게 표시한다.
+    대기 글로 계속 세어진다(새 자동 주제가 끼어들지 않게). 글 쓰는 단계가 아니면 False."""
+    with _write(conn):
+        row = conn.execute("SELECT checkpoint FROM jobs WHERE id = ? AND status = 'generating'", (job_id,)).fetchone()
+        if row is None:
+            return False
+        cp = json.loads(row["checkpoint"])
+        cp["stale_hold"] = hold
+        conn.execute("UPDATE jobs SET status = 'queued', error = ?, checkpoint = ?, updated_at = ? WHERE id = ?",
+                     (note, json.dumps(cp, ensure_ascii=False), _now(), job_id))
+        return True
+
+
+HOLD_ACTIONS = ("keep", "later", "cancel")
+
+
+def resolve_hold(conn: sqlite3.Connection, job_id: int, nonce: str, action: str) -> bool:
+    """제도 변경 확인 질문의 답. 질문 번호(nonce)가 지금 것과 같을 때만 한 번에 처리한다.
+    keep: 표시를 지우고 원래 순서대로 다시 쓰기(이번 확인은 끝난 것으로 기록)
+    later: 대기열에서 빼 실패(사용자 보류)로 — jobctl retry로 다시 쓸 수 있음
+    cancel: 취소."""
+    if action not in HOLD_ACTIONS:
+        raise JobError(f"알 수 없는 답: {action}")
+    with _write(conn):
+        row = conn.execute("SELECT checkpoint FROM jobs WHERE id = ? AND status = 'queued'", (job_id,)).fetchone()
+        cp = json.loads(row["checkpoint"]) if row else {}
+        hold = cp.get("stale_hold") or {}
+        if not row or hold.get("nonce") != nonce:
+            return False
+        cp.pop("stale_hold", None)
+        now = _now()
+        if action == "keep":
+            cp["stale_ok"] = {"at": now, "by": "user"}
+            status, error = "queued", None
+        elif action == "later":
+            cp.pop("paused_at", None)        # 다시 쓰게 되면 그때 새로 판단(사용자가 이미 봄)
+            status, error = "failed", "나중에 쓰기(멈춘 사이 제도 변경 확인됨, 사용자 선택). 다시 쓰려면 jobctl retry"
+        else:
+            status, error = "canceled", "취소(멈춘 사이 제도 변경 확인됨, 사용자 선택)"
+        conn.execute("UPDATE jobs SET status = ?, error = ?, checkpoint = ?, updated_at = ? WHERE id = ?",
+                     (status, error, json.dumps(cp, ensure_ascii=False), now, job_id))
+        return True
+
+
+def held_jobs(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+    """제도 변경 확인 질문에 답을 기다리는 작업들(번호 순)."""
+    rows = conn.execute("SELECT * FROM jobs WHERE status = 'queued' AND json_extract(checkpoint, '$.stale_hold') "
+                        "IS NOT NULL ORDER BY id").fetchall()
+    return [_row_to_dict(r) for r in rows]
 
 
 def recover_interrupted(conn: sqlite3.Connection) -> list[int]:
