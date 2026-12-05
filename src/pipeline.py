@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import json
+from contextlib import nullcontext
 import logging
 import subprocess
 import sys
@@ -224,13 +225,16 @@ def make_content(svc: Services, topic: str, target_seconds: int, checks: Sequenc
     sources = sources_from(gathered["sources"])
     errors = list(gathered["errors"])
     news = [_News(**n) for n in gathered["news"]]
-    result = svc.generator.generate(topic, sources, target_seconds,
-                                    news=[(n.published[5:16], n.title) for n in news], checks=checks,
-                                    recent_titles=recent_titles, keep_title=keep_title)
-    # 발행 전 자동 검토: 자료와 다시 대조해 고치고, 사람에게는 끝내 판단 못 한 것만 넘긴다
-    result = svc.generator.review(topic, sources, target_seconds, result)
-    # 사실 확인: 문장마다 자료와 대조, 끝내 근거를 못 찾은 글은 아침 자동 발행에서 뺀다
-    result, fact = svc.generator.fact_check(topic, sources, target_seconds, result)
+    # 초안·검토·사실 확인이 같은 [자료]를 여러 번 보내므로, 설정(GEMINI_CACHE)이 켜져 있으면 자료 캐시로 함께 읽는다
+    source_cache = getattr(svc.generator, "source_cache", None)
+    with source_cache(sources) if source_cache else nullcontext():
+        result = svc.generator.generate(topic, sources, target_seconds,
+                                        news=[(n.published[5:16], n.title) for n in news], checks=checks,
+                                        recent_titles=recent_titles, keep_title=keep_title)
+        # 발행 전 자동 검토: 자료와 다시 대조해 고치고, 사람에게는 끝내 판단 못 한 것만 넘긴다
+        result = svc.generator.review(topic, sources, target_seconds, result)
+        # 사실 확인: 문장마다 자료와 대조, 끝내 근거를 못 찾은 글은 아침 자동 발행에서 뺀다
+        result, fact = svc.generator.fact_check(topic, sources, target_seconds, result)
     warnings = list(result.warnings)
     fallback = result.model != svc.settings.gemini_model
     if fallback:

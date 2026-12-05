@@ -6,8 +6,10 @@
 """
 from __future__ import annotations
 
+import hashlib
 import logging
 import re
+from contextlib import contextmanager
 import unicodedata
 import time
 from pathlib import Path
@@ -26,7 +28,8 @@ from src.link_check import check_action_links, home_links_overpromising
 from src.content_schema import (MasterContent, Shorts, paragraph_text, section_paragraphs,
                                 section_texts)
 from src.source_fetcher import Source
-from templates.prompt_template import (CHANGE_SYSTEM_INSTRUCTION, FACT_SYSTEM_INSTRUCTION, REVIEW_SYSTEM_INSTRUCTION, SHORTS_SYSTEM_INSTRUCTION, SYSTEM_INSTRUCTION,
+from templates.prompt_template import (CACHE_SYSTEM_INSTRUCTION, cache_contents, with_role,
+                                      CHANGE_SYSTEM_INSTRUCTION, FACT_SYSTEM_INSTRUCTION, REVIEW_SYSTEM_INSTRUCTION, SHORTS_SYSTEM_INSTRUCTION, SYSTEM_INSTRUCTION,
                                       build_change_prompt, build_fact_prompt, build_prompt, build_review_prompt, build_shorts_repair_prompt,
                                       narration_budget, BODY_TARGET_CHARS)
 
@@ -50,6 +53,12 @@ FLEX_WAITS = (300, 600, 900)
 # 429(한도)는 기다려도 잘 안 풀려 예전처럼 바로 일반 요금으로 넘긴다.
 # 기다려도 계속 혼잡하면 그 모델은 이 시간(초) 동안 Flex를 건너뛰고 일반 요금으로 바로 보낸다(글 하나가 끝없이 늦어지지 않게).
 FLEX_PAUSE_S = 3600
+# 자료 캐시(2026-12-05): 글 한 편의 초안·검토·사실 확인이 같은 [자료]를 3~6번 보내므로 한 번 캐시에 올려 두고 읽는다
+# (캐시 읽기는 입력 단가의 10%, 보관료는 100만 토큰당 시간당 $0.50). 글이 끝나면 바로 지우고, 지우지 못해도
+# 이 시간이 지나면 저절로 사라진다. Flex 혼잡 대기(최악 약 95분)보다 길게 잡는다.
+CACHE_TTL_S = 7200
+# 이보다 짧은 자료는 아낄 것이 적고 캐시 최소 토큰에도 걸릴 수 있어 캐시를 만들지 않는다(글자 수).
+CACHE_MIN_CHARS = 12_000
 
 _TRANSIENT_CODES = {429, 500, 502, 503, 504}
 _EMOJI = re.compile(
@@ -69,6 +78,19 @@ class GenerationError(RuntimeError):
 
 class ModelBusyError(GenerationError):
     """모델이 계속 바쁘거나 한도에 걸려(일시 오류) 지금은 못 씀 → 실행기가 잠시 뒤 다시 시도한다."""
+
+
+@dataclass
+class _SourceCache:
+    """글 한 편 동안의 자료 캐시. 모델마다 따로 만든다(캐시는 모델 전용)."""
+    key: str
+    contents: str
+    names: dict[str, str] = field(default_factory=dict)     # 모델 → 캐시 이름(글이 끝나면 모두 지움)
+    off: bool = False     # 만들기나 캐시 요청이 한 번이라도 실패하면 이번 글은 모든 모델에서 캐시 없이(원래 방식)
+
+
+def _sources_key(sources: Sequence[Source]) -> str:
+    return hashlib.sha256(cache_contents(sources).encode()).hexdigest()
 
 
 @dataclass
@@ -860,8 +882,14 @@ class ContentGenerator:
         flex_waits: Sequence[float] = FLEX_WAITS,
         flex_log: Path | None = None,
         clock: Callable[[], float] = time.monotonic,
+        cache: bool = False,
     ) -> None:
         self.client = client
+        # True면 source_cache() 안에서 초안·검토·사실 확인이 [자료]를 캐시로 함께 읽는다(입력 비용 절감).
+        self.cache = cache
+        self._cache: _SourceCache | None = None
+        # 목록을 넣어 두면 요청마다 토큰 사용량을 모은다(시험·비용 계산용). None이면 모으지 않음.
+        self.usage: list[dict[str, Any]] | None = None
         # True면 매 요청을 Flex 요금(50% 할인)으로 먼저 보내고, 혼잡·시간 초과면 같은 모델을 일반 요금으로 다시 보낸다.
         # 모델·지시문·자료는 그대로라 글 내용은 같고 응답만 늦어질 수 있다.
         self.flex = flex
@@ -887,11 +915,13 @@ class ContentGenerator:
         kwargs.setdefault("second_model", settings.gemini_second_model or None)
         kwargs.setdefault("flex", settings.gemini_flex)
         kwargs.setdefault("flex_log", flex_stats.log_path(settings))
+        kwargs.setdefault("cache", settings.gemini_cache)
         return cls(client, settings.gemini_model, **kwargs)
 
     def _call(self, model: str, prompt: str, schema: type = MasterContent,
-              system: str = SYSTEM_INSTRUCTION, flex: bool | None = None) -> str:
-        """flex: None이면 self.flex를 따른다. 사용자가 텔레그램에서 바로 기다리는 짧은 요청은 False."""
+              system: str = SYSTEM_INSTRUCTION, flex: bool | None = None, cache_name: str | None = None) -> str:
+        """flex: None이면 self.flex를 따른다. 사용자가 텔레그램에서 바로 기다리는 짧은 요청은 False.
+        cache_name: 자료 캐시 이름. 있으면 prompt는 [자료]를 뺀 지시문이고 system은 [역할 지시]로 앞에 붙는다."""
         if (self.flex if flex is None else flex) and not self._flex_paused(model):
             waits = (0, *self.flex_waits)
             for i, wait in enumerate(waits):
@@ -902,7 +932,7 @@ class ContentGenerator:
                         break
                 start = self.clock()
                 try:
-                    text = self._request(model, prompt, schema, system, flex=True)
+                    text = self._request(model, prompt, schema, system, flex=True, cache_name=cache_name)
                 except Exception as exc:  # noqa: BLE001 - 혼잡만 기다렸다 다시 보낸다
                     flex_stats.record(self.flex_log, "job", model, flex_stats.outcome(exc), self.clock() - start)
                     if not _is_transient(exc):
@@ -919,7 +949,7 @@ class ContentGenerator:
                 log.warning("%s Flex 계속 혼잡, %d분 동안 이 모델은 Flex 건너뜀", model, FLEX_PAUSE_S // 60)
             # Flex는 서버가 자동으로 일반 요금으로 바꿔 주지 않으므로 여기서 넘긴다.
             log.warning("%s Flex 대신 일반 요금으로 다시 요청", model)
-        return self._request(model, prompt, schema, system, flex=False)
+        return self._request(model, prompt, schema, system, flex=False, cache_name=cache_name)
 
     # 모델별로 기다려도 Flex가 계속 혼잡했던 시각 + FLEX_PAUSE_S. 실행기 안 모든 생성기·스레드가 함께 본다.
     _flex_pause_until: dict[str, float] = {}
@@ -927,35 +957,113 @@ class ContentGenerator:
     def _flex_paused(self, model: str) -> bool:
         return self.clock() < ContentGenerator._flex_pause_until.get(model, 0.0)
 
-    def _request(self, model: str, prompt: str, schema: type, system: str, flex: bool) -> str:
+    @contextmanager
+    def source_cache(self, sources: Sequence[Source]):
+        """이 안에서 같은 [자료]를 쓰는 초안·검토·사실 확인은 자료 캐시를 함께 읽는다.
+        캐시는 처음 필요할 때 모델별로 만들고, 끝나면 지운다. 캐시가 꺼져 있거나 자료가 짧으면 아무것도 안 한다."""
+        contents = cache_contents(sources) if sources else ""
+        if not self.cache or len(contents) < CACHE_MIN_CHARS:
+            yield
+            return
+        self._cache = _SourceCache(_sources_key(sources), contents)
+        try:
+            yield
+        finally:
+            cache, self._cache = self._cache, None
+            for model, name in cache.names.items():
+                try:
+                    self.client.caches.delete(name=name)
+                except Exception as exc:  # noqa: BLE001 - 못 지워도 CACHE_TTL_S 뒤 저절로 사라짐
+                    log.warning("%s 자료 캐시 삭제 실패(%d초 뒤 자동 만료): %s", model, CACHE_TTL_S, exc)
+
+    def _cache_name(self, model: str, sources: Sequence[Source]) -> str | None:
+        cache = self._cache
+        if cache is None or cache.off or _sources_key(sources) != cache.key:
+            return None
+        if model not in cache.names:
+            try:
+                created = self.client.caches.create(model=model, config=types.CreateCachedContentConfig(
+                    contents=[types.Content(role="user", parts=[types.Part(text=cache.contents)])],
+                    system_instruction=CACHE_SYSTEM_INSTRUCTION,
+                    ttl=f"{CACHE_TTL_S}s", display_name="jalcheck-sources"))
+            except Exception as exc:  # noqa: BLE001 - 캐시는 비용 절감용이라 실패하면 원래대로 보낸다
+                log.warning("%s 자료 캐시 만들기 실패, 이번 글은 캐시 없이: %s", model, exc)
+                cache.off = True
+                return None
+            cache.names[model] = created.name
+            log.info("%s 자료 캐시 만듦(%s토큰)", model,
+                     getattr(getattr(created, "usage_metadata", None), "total_token_count", "?"))
+        return cache.names[model]
+
+    def _cache_off(self) -> None:
+        """이번 글은 남은 요청을 모두 원래 방식으로. 만든 캐시는 source_cache()가 끝날 때 지운다."""
+        if self._cache is not None:
+            self._cache.off = True
+
+    def _record_usage(self, model: str, response: Any, flex: bool, cached: bool) -> None:
+        meta = getattr(response, "usage_metadata", None)
+        if meta is None:
+            return
+        row = {"model": model, "flex": flex, "cache": cached,
+               "prompt": getattr(meta, "prompt_token_count", None) or 0,
+               "cached": getattr(meta, "cached_content_token_count", None) or 0,
+               "output": getattr(meta, "candidates_token_count", None) or 0,
+               "thoughts": getattr(meta, "thoughts_token_count", None) or 0}
+        log.info("Gemini 사용량 %s flex=%s cache=%s 입력 %s(캐시 %s) 출력 %s 생각 %s", model, flex, cached,
+                 row["prompt"], row["cached"], row["output"], row["thoughts"])
+        if self.usage is not None:
+            self.usage.append(row)
+
+    def _request(self, model: str, prompt: str, schema: type, system: str, flex: bool,
+                 cache_name: str | None = None) -> str:
         extra: dict[str, Any] = {}
         if flex:
             extra = {"service_tier": types.ServiceTier.FLEX,
                      "http_options": types.HttpOptions(timeout=FLEX_TIMEOUT_MS)}
+        if cache_name:
+            # 캐시를 쓰는 요청은 시스템 지시를 따로 줄 수 없다(API 400) → 역할 지시를 요청 앞에 붙인다
+            extra["cached_content"] = cache_name
+            contents = with_role(system, prompt)
+        else:
+            extra["system_instruction"] = system
+            contents = prompt
         response = self.client.models.generate_content(
             model=model,
-            contents=prompt,
+            contents=contents,
             config=types.GenerateContentConfig(
-                system_instruction=system,
                 response_mime_type="application/json",
                 response_schema=schema,
                 temperature=0.7,
                 **extra,
             ),
         )
+        self._record_usage(model, response, flex, bool(cache_name))
         text = getattr(response, "text", None)
         if not text:
             raise GenerationError("모델이 빈 응답을 돌려줬습니다")
         return text
 
     def _call_with_retry(self, prompt: str, models: Sequence[str] | None = None,
+                         cached: tuple[Sequence[Source], str] | None = None,
                          **call_kwargs) -> tuple[str, str]:
-        """(응답 글자, 실제 쓴 모델). 모든 모델이 일시적 오류로 실패하면 ModelBusyError."""
+        """(응답 글자, 실제 쓴 모델). 모든 모델이 일시적 오류로 실패하면 ModelBusyError.
+        cached: (자료, [자료]를 뺀 지시문). source_cache() 안이고 그 모델의 캐시가 있으면 캐시로 보낸다.
+        캐시를 못 만들었거나 캐시 요청이 어떤 오류(만료·혼잡 등)든 나면 같은 요청을 바로 원래 지시문(prompt)으로
+        다시 보내고, 이번 글은 끝까지 캐시를 쓰지 않는다. 그 뒤 오류는 원래와 똑같이 재시도·예비 모델로 처리한다.
+        단 Flex 혼잡(503 등)은 _call 안에서 기다렸다 캐시 그대로 다시 보낸다: 캐시 문제가 아니라 Google 쪽 혼잡이라
+        할인을 유지한다(Codex 리뷰 2026-12-05 검토 후 결정). 만료 등 캐시 오류(4xx)는 Flex에서도 바로 여기로 나온다."""
         last: Exception | None = None
         for model in models or self.models:
             timeouts = 0
             for attempt in range(len(self.retry_waits) + 1):
+                name = self._cache_name(model, cached[0]) if cached else None
                 try:
+                    if name:
+                        try:
+                            return self._call(model, cached[1], cache_name=name, **call_kwargs), model
+                        except Exception as exc:  # noqa: BLE001 - 캐시는 비용 절감용, 문제가 있으면 원래 방식으로
+                            log.warning("%s 자료 캐시 요청 실패, 이번 글은 캐시 없이 다시 요청: %s", model, exc)
+                            self._cache_off()
                     return self._call(model, prompt, **call_kwargs), model
                 except Exception as exc:  # noqa: BLE001 - 종류를 보고 재시도 여부 결정
                     if not _is_transient(exc):
@@ -993,7 +1101,10 @@ class ContentGenerator:
             prompt = build_prompt(topic, sources, target_seconds, feedback=feedback, news=news,
                                   previous=draft[0] if draft else None, checks=checks,
                                   recent_titles=recent_titles, keep_title=keep_title)
-            raw, model = self._call_with_retry(prompt, models=self.blog_models)
+            cached_prompt = build_prompt(topic, sources, target_seconds, feedback=feedback, news=news,
+                                         previous=draft[0] if draft else None, checks=checks,
+                                         recent_titles=recent_titles, keep_title=keep_title, cached=True)
+            raw, model = self._call_with_retry(prompt, models=self.blog_models, cached=(sources, cached_prompt))
             try:
                 content = MasterContent.model_validate_json(raw)
             except ValidationError as exc:
@@ -1036,7 +1147,9 @@ class ContentGenerator:
         try:
             raw, _model = self._call_with_retry(
                 build_review_prompt(topic, sources, original.model_dump_json(), before),
-                models=self.blog_models, schema=ReviewOutcome, system=REVIEW_SYSTEM_INSTRUCTION)
+                models=self.blog_models, schema=ReviewOutcome, system=REVIEW_SYSTEM_INSTRUCTION,
+                cached=(sources, build_review_prompt(topic, sources, original.model_dump_json(), before,
+                                                     cached=True)))
             outcome = ReviewOutcome.model_validate_json(raw)
         except Exception as exc:  # noqa: BLE001 - 검토는 덧붙이는 단계라 실패해도 처음 글로 진행
             log.warning("발행 전 자동 검토 실패(처음 글 유지): %s: %s", exc.__class__.__name__, exc)
@@ -1068,7 +1181,8 @@ class ContentGenerator:
 
     def _fact_issues(self, topic: str, sources: Sequence[Source], units: Sequence[str]) -> list[FactIssue]:
         raw, _model = self._call_with_retry(build_fact_prompt(topic, sources, units), models=self.blog_models,
-                                            schema=FactCheckOutcome, system=FACT_SYSTEM_INSTRUCTION)
+                                            schema=FactCheckOutcome, system=FACT_SYSTEM_INSTRUCTION,
+                                            cached=(sources, build_fact_prompt(topic, sources, units, cached=True)))
         return judge_claims(FactCheckOutcome.model_validate_json(raw), sources)
 
     def fact_check(self, topic: str, sources: Sequence[Source], target_seconds: int,
@@ -1098,7 +1212,9 @@ class ContentGenerator:
                         for i in issues]
             raw, _model = self._call_with_retry(
                 build_review_prompt(topic, sources, content.model_dump_json(), problems),
-                models=self.blog_models, schema=ReviewOutcome, system=REVIEW_SYSTEM_INSTRUCTION)
+                models=self.blog_models, schema=ReviewOutcome, system=REVIEW_SYSTEM_INSTRUCTION,
+                cached=(sources, build_review_prompt(topic, sources, content.model_dump_json(), problems,
+                                                     cached=True)))
             outcome = ReviewOutcome.model_validate_json(raw)
             candidate, why = self._accept_review(content, outcome, sources, target_seconds, topic)
         except Exception as exc:  # noqa: BLE001 - 고치기에 실패하면 문장을 그대로 사람에게 넘긴다

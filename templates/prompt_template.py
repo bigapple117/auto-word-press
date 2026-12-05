@@ -159,6 +159,33 @@ def source_block(s: Source) -> str:
     return f"<자료 id=\"{s.id}\"{kind} 제목=\"{s.title}\" 주소=\"{s.url}\">\n{s.text}\n</자료>"
 
 
+# 자료 캐시(2026-12-05): 글 한 편 동안 [자료]를 Gemini 캐시에 한 번 올려 두고 초안·검토·사실 확인이 함께 읽는다.
+# 캐시를 쓰는 요청에는 시스템 지시를 따로 붙일 수 없어(API 400) 단계별 역할 지시는 요청 맨 앞 [역할 지시]로 옮긴다.
+CACHE_SYSTEM_INSTRUCTION = """\
+이 대화 맨 앞의 [자료]는 한국 생활 정보 블로그 '잘체크'의 글 한 편을 위한 근거 자료다.
+요청마다 맨 앞의 [역할 지시]에 적힌 역할과 규칙을 시스템 지시처럼 가장 먼저, 그대로 따른다.
+"""
+CACHED_SOURCES_NOTE = "[자료]는 이 대화 맨 앞에 주었다. 근거는 그 [자료]에서만 찾는다."
+
+
+def sources_text(sources: Sequence[Source]) -> str:
+    return "\n\n".join(source_block(s) for s in sources)
+
+
+def cache_contents(sources: Sequence[Source]) -> str:
+    """캐시에 올리는 내용. 요청에서 [자료]를 빼고 이것을 앞에 둔 것과 같다."""
+    return "[자료]\n\n" + sources_text(sources)
+
+
+def with_role(system: str, prompt: str) -> str:
+    """캐시 요청용: 시스템 지시를 요청 맨 앞 [역할 지시]로 옮긴다."""
+    return f"[역할 지시]\n{system.strip()}\n[역할 지시 끝]\n\n{prompt}"
+
+
+def _sources_part(sources: Sequence[Source], cached: bool) -> list[str]:
+    return [CACHED_SOURCES_NOTE] if cached else ["[자료]", sources_text(sources)]
+
+
 def build_prompt(
     topic: str,
     sources: Sequence[Source],
@@ -170,6 +197,7 @@ def build_prompt(
     checks: Sequence[str] = (),
     recent_titles: Sequence[str] = (),
     keep_title: str | None = None,
+    cached: bool = False,
 ) -> str:
     """사용자 지시문을 만든다. feedback은 이전 결과가 검사에 걸렸을 때 고칠 점.
 
@@ -180,12 +208,10 @@ def build_prompt(
 
     news: (날짜, 제목) 목록. 변경 신호로만 쓴다.
     previous: 검사에 걸린 이전 결과 JSON. 있으면 새로 쓰지 않고 고칠 점만 고치게 한다.
+    cached: True면 [자료]를 빼고 캐시에 올린 자료를 가리킨다(자료 캐시 요청용).
     """
     today = today or date.today()
     low, high = narration_budget(target_seconds)
-    blocks = []
-    for s in sources:
-        blocks.append(source_block(s))
     parts = [
         f"오늘 날짜: {today.isoformat()}",
         f"주제: {topic}",
@@ -195,12 +221,11 @@ def build_prompt(
         f" 공백 포함 {BODY_TARGET_CHARS[0]:,}~{BODY_TARGET_CHARS[1]:,}자로 쓴다. 표·체크리스트·FAQ·마무리는 이 글자 수에"
         f" 들어가지 않으므로, 표가 있는 소제목도 문단으로 구분법·예외·다음 행동을 설명한다"
         f" (권장: 소제목마다 문단·주의·요약 합계 약 {SECTION_TARGET_CHARS[0]}~{SECTION_TARGET_CHARS[1]}자).",
-        "아래 [자료]만 근거로 마스터 콘텐츠 JSON을 만든다. 자료 밖 지식으로 숫자나 기준을 채우지 않는다.",
+        ("앞에 준" if cached else "아래") + " [자료]만 근거로 마스터 콘텐츠 JSON을 만든다. 자료 밖 지식으로 숫자나 기준을 채우지 않는다.",
         *([LAW_NOTE] if any(s.via == "law" for s in sources) else []),
         *([CHANGE_NOTE] if any(s.via == "news" for s in sources) else []),
         *([CURRENT_NOTE] if any(s.via == "current" for s in sources) else []),
-        "[자료]",
-        "\n\n".join(blocks),
+        *_sources_part(sources, cached),
     ]
     if news:
         lines = "\n".join(f"- {d} {t}" for d, t in news)
@@ -300,10 +325,9 @@ REVIEW_SYSTEM_INSTRUCTION = """\
 
 
 def build_review_prompt(topic: str, sources: Sequence[Source], content_json: str,
-                        warnings: Sequence[str], today: date | None = None) -> str:
+                        warnings: Sequence[str], today: date | None = None, cached: bool = False) -> str:
     """발행 전 최종 검수 지시문. 글 JSON을 자료와 대조해 고친 글과 보고를 돌려받는다."""
     today = today or date.today()
-    blocks = "\n\n".join(source_block(s) for s in sources)
     found = "\n".join(f"- {w}" for w in warnings) or "- 없음"
     return "\n\n".join([
         f"오늘 날짜: {today.isoformat()}",
@@ -311,7 +335,7 @@ def build_review_prompt(topic: str, sources: Sequence[Source], content_json: str
         *([LAW_NOTE] if any(s.via == "law" for s in sources) else []),
         *([CHANGE_NOTE] if any(s.via == "news" for s in sources) else []),
         *([CURRENT_NOTE] if any(s.via == "current" for s in sources) else []),
-        "[자료]", blocks,
+        *_sources_part(sources, cached),
         "[자동 검사 경고 - 프로그램이 찾은 것. 숫자 경고는 표기 차이로 잘못 걸린 것일 수 있으니 자료와 대조해 판단한다]",
         found,
         "[검수할 글]", content_json,
@@ -344,10 +368,9 @@ FACT_SYSTEM_INSTRUCTION = """\
 
 
 def build_fact_prompt(topic: str, sources: Sequence[Source], article: Sequence[str],
-                      today: date | None = None) -> str:
+                      today: date | None = None, cached: bool = False) -> str:
     """사실 확인 지시문. 글은 문단·표 줄 단위로 나눠 준다."""
     today = today or date.today()
-    blocks = "\n\n".join(source_block(s) for s in sources)
     lines = "\n".join(f"- {t}" for t in article if t.strip())
     return "\n\n".join([
         f"오늘 날짜: {today.isoformat()}",
@@ -355,7 +378,7 @@ def build_fact_prompt(topic: str, sources: Sequence[Source], article: Sequence[s
         *([LAW_NOTE] if any(s.via == "law" for s in sources) else []),
         *([CHANGE_NOTE] if any(s.via == "news" for s in sources) else []),
         *([CURRENT_NOTE] if any(s.via == "current" for s in sources) else []),
-        "[자료]", blocks,
+        *_sources_part(sources, cached),
         "[확인할 글 - 문단·표 줄 단위]", lines,
         "사실 문장마다 판정을 JSON(claims)으로 돌려준다.",
     ])
