@@ -1,3 +1,5 @@
+작업 중: Claude (2026-12-05 22:40 KST, API 한도 오류 일시정지·멈춘 글 점검 — orchestrator·db·topic_service·telegram)
+
 # HANDOFF
 
 
