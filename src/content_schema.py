@@ -79,9 +79,11 @@ class Scene(BaseModel):
 
 
 class Shorts(BaseModel):
-    title: str = Field(description="쇼츠 제목 40자 이내(유튜브 제목)")
+    title: str = Field(description=(
+        "쇼츠 제목 40자 이내(유튜브 제목). 제도 설명서 투('~받는 3가지 조건') 말고 시청자 상황이나 흔한 오해에서 시작"))
     hook: str = Field(default="", description=(
-        "영상 내내 위쪽에 떠 있는 질문 14자 이내. 시청자 입장의 질문, 주제 이름은 반복하지 않음. 예: '나도 받을 수 있을까?'"))
+        "영상 내내 위쪽에 떠 있는 질문 14자 이내. 이 글 대상의 구체적 상황을 담은 질문, 편마다 다르게. "
+        "주제 이름 반복·공용 질문('나도 받을 수 있을까?') 금지. 예: '10년 못 채웠다면?'"))
     scenes: list[Scene] = Field(description="장면 4~8개. 첫 장면은 핵심 숫자와 놓치면 안 되는 이유")
 
 
