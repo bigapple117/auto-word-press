@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import html
+import logging
 import re
 from dataclasses import dataclass
 from datetime import date
@@ -14,6 +15,8 @@ from typing import Any, Sequence
 from urllib.parse import urlparse
 
 import requests
+
+log = logging.getLogger(__name__)
 
 from src.config import Settings
 
@@ -165,11 +168,54 @@ def _squash(text: str) -> str:
     return re.sub(r"[\s\-·]", "", text).lower()
 
 
+# 국회 의안(…일부개정법률안 등)은 아직 확정되지 않은 내용이라 현재 기준의 근거로 쓰면 안 된다 → 맨 뒤로
+_BILL = re.compile(r"(개정|제정)법률안|입법예고|^\s*\[\d{7}\]")   # '[2101856] …법률안'처럼 의안 번호로 시작하는 것도
+
+
+def _bigrams(text: str) -> set[str]:
+    return {text[i:i + 2] for i in range(len(text) - 1)}
+
+
+def _off_topic(hits: Sequence[SearchHit], core: str) -> bool:
+    """검색 제목·요약에 제도 이름 글자쌍이 절반 이하면 주제와 다른 페이지로 본다.
+    낱말 단위 일치가 아니라 글자쌍이라 '공익직불금'과 '기본형공익직불'처럼 조금 다르게 쓴 것도 맞는다.
+    같은 주소가 두 검색에 다 나오면 두 결과의 제목·요약을 함께 본다. 제목과 요약을 이어 붙이지 않고 따로 글자쌍을
+    구한다(경계에서 '자녀 교육'+'급여 지급'→'육급' 같은 없는 글자쌍이 생기지 않게)."""
+    need = _bigrams(_squash(core))
+    if not need:
+        return False
+    have: set[str] = set()
+    for h in hits:
+        have |= _bigrams(_squash(h.title)) | _bigrams(_squash(h.description))
+    return len(need & have) * 2 <= len(need)
+
+
 def find_official_urls(search: NaverSearch, topic: str, limit: int = 8) -> list[str]:
-    """주제로 웹문서를 검색해 공식 근거 후보 주소를 돌려준다. 시·도청 페이지 중 검색 제목에 제도 이름이 없는 것
-    (전국 K-패스 글에 나온 경기패스·인천 i-패스 안내 등)은 중앙부처·공공기관 뒤로 미룬다(빼지는 않음)."""
-    hits = search.web(topic, display=30)
-    titles = {h.url: _squash(h.title) for h in hits}
-    core = _squash(core_keyword(topic))
-    urls = official_candidates(hits, limit=30)
-    return sorted(urls, key=lambda u: is_local(u) and core not in titles.get(u, ""))[:limit]
+    """주제로 웹문서를 검색해 공식 근거 후보 주소를 돌려준다.
+    - 주제 문장 검색 뒤 제도 이름(core_keyword)으로도 한 번 더 찾아 합친다: '국민연금 추납 신청 방법과 유불리'처럼
+      긴 문장으로는 공식 페이지가 1개만 나오는 일이 있었다(2026-12-05).
+    - 검색 제목·요약에 제도 이름이 거의 없는 페이지는 뒤로 미룬다: 공식 사이트면 순서대로 가져와 '교육급여' 글에
+      한부모가족·생계급여·장애수당 페이지가 들어간 일이 있었다(2026-12-05). 빼지는 않는다(후보가 모자라면 쓰게).
+      낱말 수로 순위를 매기면 '지급'이 든 지역 뉴스가 공식 안내보다 앞서는 일이 생겨, 순위는 네이버 검색 순서를 따른다.
+    - 국회 법률안(아직 확정 안 된 내용)은 맨 뒤.
+    - 시·도청 페이지 중 검색 제목에 제도 이름이 없는 것(전국 K-패스 글에 나온 경기패스 등)은 중앙부처·공공기관 뒤로."""
+    core = core_keyword(topic)
+    hits = list(search.web(topic, display=30))
+    if _squash(core) != _squash(topic):
+        try:
+            hits += search.web(core, display=30)
+        except Exception as exc:  # noqa: BLE001 - 보조 검색이라 실패해도 첫 검색 결과로 진행
+            log.warning("제도 이름 검색 실패(%s): %s", core, exc)
+    seen: dict[str, list[SearchHit]] = {}   # 주소별 검색 결과(처음 나온 순서 유지)
+    for h in hits:
+        seen.setdefault(h.url, []).append(h)
+    squashed_core = _squash(core)
+    urls = official_candidates([found[0] for found in seen.values()], limit=60)
+
+    def key(u: str) -> tuple[bool, bool, bool]:
+        found = seen[u]
+        return (any(_BILL.search(h.title) for h in found),
+                _off_topic(found, core),
+                is_local(u) and not any(squashed_core in _squash(h.title) for h in found))
+    # 정렬은 '뒤로 미루기'만 한다(같은 묶음 안에서는 네이버 검색 순서 유지)
+    return sorted(urls, key=key)[:limit]

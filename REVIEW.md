@@ -82,3 +82,9 @@ PASS
 - 1차 CHANGES_REQUESTED: (1) 캐시 요청 일시 오류가 계속되면 원래 방식으로 안 넘어감 (2) 원래 방식 요청의 오류가 첫 캐시 오류로 덮임 (3) 실패 뒤 예비 모델에서 캐시를 다시 만듦 (4) 오류 처리 중 삭제 실패한 캐시를 추적에서 뺌 → 모두 수정(캐시 요청이 어떤 오류든 나면 같은 시도에서 원래 방식, 이번 글 전체 캐시 끔, 정리는 글 끝에 한꺼번에), 테스트 추가
 - 2차 CHANGES_REQUESTED: Flex 혼잡(503·429)은 _call 안에서 기다렸다 캐시로 다시 보내 바로 원래 방식으로 안 넘어감
 - Claude 판단(최종): 2차는 의도된 동작이라 수정 안 함. Flex 혼잡은 캐시 문제가 아닌 Google 혼잡이고, 원래 방식으로 바꿔도 같은 혼잡을 만남. 캐시 자체 오류(4xx)는 Flex에서도 바로 원래 방식으로 넘어감을 테스트로 고정(test_flex_cache_error_falls_back_to_plain, test_flex_busy_waits_and_keeps_cache). 프롬프트 의미 동등성(역할 지시 위치 이동)은 코드 검토로 못 정하므로 실제 글 비교(scripts/cache_trial.py)와 사용자 확인으로 판단. 기본 꺼짐이라 켜기 전까지 운영 영향 없음
+
+## 2026-12-05 공식 자료 찾기 관련도·재검색 (src/source_finder.py find_official_urls) 검토
+- 검토자: Codex gpt-6-astra high (ask-ai 리뷰 일반→한 단계 올림, 메모리 내 재현, 실제 검색 재호출 없음)
+- 1차 CHANGES_REQUESTED: (1) 법률안 정규식이 '법률안내'·'유의안내'도 잡음 (2) 같은 주소가 두 검색에 나오면 첫 결과 요약만 봄 (3) 제목·요약을 이어 붙여 경계에 없는 글자쌍이 생김 → 모두 수정, 회귀 테스트 추가(test_review_cases_bill_pattern_merged_hits_and_field_boundaries)
+- 2차 PASS: 세 건 해소 확인, 관련 테스트 23개 통과(전체 895개는 Claude가 실행해 통과)
+- 미검증: 실제 글 품질 변화(적용 후 새 글로 확인)

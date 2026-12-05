@@ -1,7 +1,7 @@
 import pytest
 
 from src.source_finder import (NaverSearch, SearchError, SearchHit, is_official,
-                               find_official_urls, is_local, official_candidates)
+                               find_official_urls, is_local, official_candidates, _off_topic)
 
 
 @pytest.mark.parametrize("url, ok", [
@@ -105,4 +105,75 @@ def test_local_government_pages_go_last_unless_title_names_the_program():
     assert find_official_urls(S(), "K-패스 환급 대상", limit=3) == [
         "https://www.busan.go.kr/b", "https://www.molit.go.kr/c", "https://www.gg.go.kr/a"]
     assert find_official_urls(S(), "기후동행카드 신청 방법", limit=2) == [
-        "https://www.molit.go.kr/c", "https://news.seoul.go.kr/d"]   # 제목에 이름이 있는 서울시 페이지는 안 밀림
+        "https://news.seoul.go.kr/d", "https://www.molit.go.kr/c"]   # 제목에 이름이 있는 서울시 페이지가 앞으로
+
+
+def test_relevant_pages_first_and_program_name_searched_too():
+    """'교육급여' 글에 한부모·생계급여 페이지가 먼저 들어가던 문제(2026-12-05)."""
+    class S:
+        queries: list[str] = []
+
+        def web(self, q, display=30):
+            self.queries.append(q)
+            if q == "교육급여":
+                return [SearchHit("교육급여 안내 | 교육부", "https://www.moe.go.kr/edu", ""),
+                        SearchHit("한부모가족 지원", "https://www.mogef.go.kr/a", "")]
+            return [SearchHit("한부모가족 자녀양육 지원", "https://www.mogef.go.kr/a", ""),
+                    SearchHit("생계급여 | 정부24", "https://www.gov.kr/b", ""),
+                    SearchHit("기초생활보장 급여", "https://www.daegu.go.kr/c", "교육급여 지급 기준"),
+                    SearchHit("블로그 글", "https://blog.naver.com/x", "교육급여")]
+    s = S()
+    assert find_official_urls(s, "교육급여 지원 대상과 신청 방법", limit=4) == [
+        "https://www.moe.go.kr/edu", "https://www.daegu.go.kr/c",     # 제목에 이름 → 요약에 이름 순
+        "https://www.mogef.go.kr/a", "https://www.gov.kr/b"]          # 없는 것은 빼지 않고 뒤로(검색 순서 유지)
+    assert s.queries == ["교육급여 지원 대상과 신청 방법", "교육급여"]
+
+
+def test_program_name_search_failure_keeps_first_results():
+    class S:
+        def web(self, q, display=30):
+            if q == "교육급여":
+                raise SearchError("한도 초과")
+            return [SearchHit("교육급여", "https://www.moe.go.kr/edu", "")]
+    assert find_official_urls(S(), "교육급여 지원 대상과 신청 방법") == ["https://www.moe.go.kr/edu"]
+
+
+def test_no_second_search_when_topic_is_program_name():
+    class S:
+        calls = 0
+
+        def web(self, q, display=30):
+            S.calls += 1
+            return []
+    find_official_urls(S(), "교육급여")
+    assert S.calls == 1
+
+
+def test_bills_go_last_and_search_order_kept_among_relevant_pages():
+    class S:
+        def web(self, q, display=30):
+            return [SearchHit("조세특례제한법 일부개정법률안", "https://likms.assembly.go.kr/a", "월세 공제 성실사업자"),
+                    SearchHit("세금절약 가이드", "https://www.nts.go.kr/guide", "성실사업자 월세 세액공제 요건"),
+                    SearchHit("연말정산 안내", "https://www.nts.go.kr/other", "의료비 교육비"),
+                    SearchHit("성실사업자 월세 세액공제", "https://www.nts.go.kr/new", "")]
+    assert find_official_urls(S(), "성실사업자 월세 공제 대상") == [
+        "https://www.nts.go.kr/guide", "https://www.nts.go.kr/new",       # 관련 페이지는 검색 순서 그대로
+        "https://www.nts.go.kr/other", "https://likms.assembly.go.kr/a"]  # 무관한 페이지, 법률안 순으로 뒤에
+
+
+def test_review_cases_bill_pattern_merged_hits_and_field_boundaries():
+    """Codex 리뷰(2026-12-05) 재현 사례."""
+    class S:
+        def web(self, q, display=30):
+            if q == "교육급여":
+                return [SearchHit("복지 안내", "https://www.moe.go.kr/b", "교육급여 지급 기준")]
+            return [SearchHit("교육급여 관련 법률안내", "https://www.moe.go.kr/a", ""),   # '법률안'이 들어가도 법률안 아님
+                    SearchHit("복지 안내", "https://www.moe.go.kr/b", ""),               # 두 번째 검색 요약에 이름 있음
+                    SearchHit("장애수당 안내", "https://www.moe.go.kr/c", ""),
+                    SearchHit("[2101856] 초·중등교육법 일부개정법률안", "https://likms.assembly.go.kr/d", "교육급여"),
+                    SearchHit("교육급여 안내", "https://www.moe.go.kr/e", "")]
+    assert find_official_urls(S(), "교육급여 지원 대상과 신청 방법") == [
+        "https://www.moe.go.kr/a", "https://www.moe.go.kr/b", "https://www.moe.go.kr/e",
+        "https://www.moe.go.kr/c", "https://likms.assembly.go.kr/d"]
+    # 제목 끝 '교육'과 요약 앞 '급여' 사이에 '육급'을 만들지 않음: 이어 붙이면 3/5, 따로 보면 2/5(무관)
+    assert _off_topic([SearchHit("자녀 교육", "https://x.go.kr", "급여 안내")], "교육급여지원")
