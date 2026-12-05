@@ -407,9 +407,43 @@ def requeue_paused(conn: sqlite3.Connection, job_id: int, note: str, paused_at: 
         if row is None:
             return False
         cp = json.loads(row["checkpoint"])
+        if cp.pop("stale_ok", None) is not None:   # 지난 멈춤의 확인은 끝났다: 이번 멈춤부터 새로 센다
+            cp["paused_at"] = paused_at
         cp.setdefault("paused_at", paused_at)
         conn.execute("UPDATE jobs SET status = 'queued', error = ?, checkpoint = ?, updated_at = ? WHERE id = ?",
                      (note, json.dumps(cp, ensure_ascii=False), _now(), job_id))
+        return True
+
+
+def stamp_paused_queued(conn: sqlite3.Connection, since: str) -> int:
+    """멈춘 동안 대기열에서 기다리기만 한 작업에도 멈춘 시각을 남긴다(오래 멈췄으면 다시 쓰기 전 제도 변경 확인).
+    멈춘 뒤 들어온 작업은 들어온 시각. 이미 있으면 그대로(지난 확인이 끝난 작업은 이번 멈춤부터). 바꾼 수."""
+    changed = 0
+    with _write(conn):
+        rows = conn.execute("SELECT id, checkpoint, created_at FROM jobs WHERE status = 'queued'").fetchall()
+        for row in rows:
+            cp = json.loads(row["checkpoint"])
+            if "stale_hold" in cp or ("paused_at" in cp and "stale_ok" not in cp):
+                continue
+            cp.pop("stale_ok", None)
+            cp["paused_at"] = max(since, row["created_at"] or since)
+            conn.execute("UPDATE jobs SET checkpoint = ? WHERE id = ?", (json.dumps(cp, ensure_ascii=False), row["id"]))
+            changed += 1
+    return changed
+
+
+def refresh_hold(conn: sqlite3.Connection, job_id: int, old_nonce: str, hold: dict[str, Any]) -> bool:
+    """확인 질문을 다시 보낸 뒤 새 질문 번호로 바꾼다. 그 사이 예전 버튼으로 이미 답했으면(표시가 없거나 번호가 다름)
+    아무것도 바꾸지 않고 False(답을 덮어쓰지 않게)."""
+    with _write(conn):
+        row = conn.execute("SELECT checkpoint FROM jobs WHERE id = ? AND status = 'queued'", (job_id,)).fetchone()
+        if row is None:
+            return False
+        cp = json.loads(row["checkpoint"])
+        if (cp.get("stale_hold") or {}).get("nonce") != old_nonce:
+            return False
+        cp["stale_hold"] = hold
+        conn.execute("UPDATE jobs SET checkpoint = ? WHERE id = ?", (json.dumps(cp, ensure_ascii=False), job_id))
         return True
 
 

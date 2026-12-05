@@ -122,11 +122,15 @@ def pick_articles(search: Any, topic: str, today: date | None = None) -> list[tu
     queries = [f"{core} {k}" for k in QUERY_WORDS] + [f"{today.year}년 달라지는 {core}"]
     if today.month >= 11:      # 연말이면 다음 해 정리 기사도 나온다
         queries.append(f"{today.year + 1}년 달라지는 {core}")
+    failures = 0
     for q in queries:
         try:
             hits = search.news(q, display=20)
         except Exception as exc:  # noqa: BLE001 - 검색 하나가 안 돼도 나머지로 진행
             log.warning("최근 변경 뉴스 검색 실패(%s): %s", q, exc)
+            failures += 1
+            if failures == len(queries):   # 전부 실패: '최근 기사 없음'과 구별(오래 멈춘 글 확인이 그냥 통과하지 않게)
+                raise RuntimeError("최근 변경 뉴스 검색 전부 실패") from exc
             continue
         for h in hits:
             when = _published(h)
@@ -160,6 +164,7 @@ def find_recent_changes(search: Any, fetch: Callable, read: Reader, topic: str, 
         picked = [(h, w) for h, w in pick_articles(search, topic, today) if h.url not in skip]
     except Exception as exc:  # noqa: BLE001
         log.warning("최근 변경 기사 고르기 실패: %r", exc)
+        out.errors.append(f"최근 변경 찾기 실패: 기사 고르기 {exc.__class__.__name__}")
         return out
     # 한 주소씩 읽어야 넘어간 주소(리다이렉트)가 생겨도 어느 기사인지(날짜·제목) 알 수 있다
     info: dict[str, dict] = {}
@@ -183,6 +188,8 @@ def find_recent_changes(search: Any, fetch: Callable, read: Reader, topic: str, 
     out.memo["articles"] = list(info.values())
     out.memo["fetch_errors"] = fetch_errors[:3]
     if not articles:
+        if picked:                         # 기사는 있었는데 하나도 못 읽음: '변경 없음'이 아니라 확인 실패
+            out.errors.append("최근 변경 찾기 실패: 기사 읽기 전부 실패")
         return out
     try:
         items = list(read(topic, articles, {k: v["date"] for k, v in info.items()}))

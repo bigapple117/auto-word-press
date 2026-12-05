@@ -63,7 +63,8 @@ class GeminiPageReader:
             )
         except genai_errors.APIError as exc:
             if getattr(exc, "code", None) in _STOP_CODES:
-                raise RelayUnavailableError(f"Gemini 대신 읽기 사용 불가({exc.code})") from exc
+                key = exc.code == 400 and any(w in str(exc) for w in ("API key", "API_KEY"))
+                raise RelayUnavailableError(f"Gemini 대신 읽기 사용 불가({exc.code}{', API key' if key else ''})") from exc
             raise SourceError(f"Gemini 대신 읽기 실패({getattr(exc, 'code', '?')})") from exc
         except Exception as exc:  # noqa: BLE001 - 어떤 오류든 이 자료 하나의 실패로 처리
             raise SourceError(f"Gemini 대신 읽기 실패: {exc.__class__.__name__}") from exc

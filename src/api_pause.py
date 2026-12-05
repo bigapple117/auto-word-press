@@ -23,7 +23,7 @@ REMIND_HOURS = 20                      # 멈춤·답 안 한 확인 질문을 �
 STATE_FILE = "api_pause.json"
 # 자료 '대신 읽기'(remote_reader)는 Gemini 403을 삼키고 자료 없음(PipelineError)으로 끝난다(11-28 작업 71·73).
 # 이 문구가 있으면 Gemini 계정 문제로 자료를 못 읽은 것이라 실패가 아니라 멈춤으로 본다.
-_READER_BLOCK = ("대신 읽기 사용 불가(401)", "대신 읽기 사용 불가(403)")
+_READER_BLOCK = ("대신 읽기 사용 불가(401)", "대신 읽기 사용 불가(403)", "대신 읽기 사용 불가(400, API key)")
 _KEY_WORDS = ("API key", "API_KEY")
 
 

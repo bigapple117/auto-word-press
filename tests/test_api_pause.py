@@ -221,3 +221,73 @@ def test_stale_question_send_failure_does_not_fail_job(env, monkeypatch):  # noq
     _add_question(svc)
     orch.run_once()
     assert svc.telegram.questions and svc.telegram.questions[0][0] == a
+
+
+def test_jobs_waiting_during_pause_also_get_checked(env, monkeypatch):  # noqa: F811
+    # 리뷰 지적: 멈춘 동안 대기열에서 기다리기만 한 글(B)도 오래 멈췄으면 확인해야 한다
+    orch, svc, conn, _ = env
+    _add_question(svc)
+    state = {"blocked": True}
+    _block_generate(svc, state)
+    a, b = db.create_job(conn, "A"), db.create_job(conn, "B")
+    orch.run_once()
+    old = (datetime.now(timezone.utc) - timedelta(days=9)).isoformat(timespec="seconds")
+    orch.pause._save({**orch.pause.load(), "since": old})
+    db.save_checkpoint(conn, a, "paused_at", old)
+    db.clear_checkpoint(conn, a, ("gathered",))      # 실제로는 9일 전 자료라 기한(24시간)이 지나 새로 모음
+    conn.execute("UPDATE jobs SET created_at = ? WHERE id IN (?, ?)", (old, a, b))
+    state["blocked"] = False
+    _with_changes(monkeypatch, {"confirmed": [{"change": "인상"}]})
+    orch._next_probe = 0.0
+    assert orch.run_once() == a and orch.run_once() == b
+    assert [q[0] for q in svc.telegram.questions] == [a, b]
+
+
+def test_probe_network_error_keeps_pause(env):  # noqa: F811
+    orch, svc, conn, _ = env
+    now = [1000.0]
+    orch.clock = lambda: now[0]
+    state = {"blocked": True}
+    _block_generate(svc, state)
+    a = db.create_job(conn, "A")
+    orch.run_once()
+    svc.generator.probe = lambda: (_ for _ in ()).throw(ConnectionError("네트워크 끊김"))
+    now[0] += api_pause.PAUSE_CHECK_SECONDS + 1
+    assert orch.run_once() is None and orch.pause.load() and db.get_job(conn, a)["status"] == "queued"
+    now[0] += orch_mod.PROBE_RETRY_SECONDS + 1
+    state["blocked"] = False
+    svc.generator.probe = lambda: None
+    assert orch.run_once() == a and db.get_job(conn, a)["status"] == "awaiting_approval"
+
+
+def test_reminder_does_not_overwrite_answer(env, monkeypatch):  # noqa: F811
+    orch, svc, conn, _ = env
+    _add_question(svc)
+    _with_changes(monkeypatch, {"confirmed": [{"change": "인상"}]})
+    a = _stale_job(conn, "A")
+    orch.run_once()
+    hold = db.get_job(conn, a)["checkpoint"]["stale_hold"]
+    old = (datetime.now(timezone.utc) - timedelta(hours=api_pause.REMIND_HOURS + 1)).isoformat()
+    db.save_checkpoint(conn, a, "stale_hold", {**hold, "asked": old})
+    real = svc.telegram.send_stale_question
+
+    def send_and_answer(*args):            # 다시 묻는 사이 예전 버튼으로 '그대로 쓰기'
+        assert db.resolve_hold(conn, a, hold["nonce"], "keep")
+        return real(*args)
+    svc.telegram.send_stale_question = send_and_answer
+    orch._next_hold_check = 0.0
+    orch._remind_holds()
+    assert "stale_hold" not in db.get_job(conn, a)["checkpoint"]
+
+
+def test_second_pause_rechecks_after_stale_ok():
+    import tempfile
+    from pathlib import Path
+    conn = db.connect(Path(tempfile.mkdtemp()) / "j.sqlite3")
+    a = db.create_job(conn, "A")
+    db.claim_next(conn)
+    db.save_checkpoint(conn, a, "paused_at", "2026-11-01T00:00:00+00:00")
+    db.save_checkpoint(conn, a, "stale_ok", {"at": "x", "by": "auto"})
+    assert db.requeue_paused(conn, a, "멈춤", "2026-12-05T00:00:00+00:00")
+    cp = db.get_job(conn, a)["checkpoint"]
+    assert "stale_ok" not in cp and cp["paused_at"] == "2026-12-05T00:00:00+00:00"

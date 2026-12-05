@@ -46,6 +46,7 @@ BUSY_GIVE_UP_SECONDS = 12 * 60 * 60        # 한 작업이 처음 바빠진 뒤 
 POLL_WAIT_SECONDS = 25
 BOTTOM_CHECK_SECONDS = 5                   # 맨 아래 다음 글 버튼 확인 주기
 NEXT_DEBOUNCE_SECONDS = 3.0                # [다음 글]을 이 안에 또 누르면 실수(두 번 눌림)로 보고 무시
+PROBE_RETRY_SECONDS = 15 * 60              # 확인 요청 자체가 네트워크 등으로 실패했을 때 다시 볼 간격
 HOLD_CHECK_SECONDS = 10 * 60               # 제도 변경 확인 질문에 답이 없는지 보는 간격
 NAMES = {"stale": "확인", "publish": "발행", "force": "발행", "hold": "보류", "cancel": "취소", "register": "주제 등록", "more": "새 후보",
          "next": "다음 글"}
@@ -214,12 +215,16 @@ class Orchestrator:
         try:
             if probe:
                 probe()
-        except Exception as exc:  # noqa: BLE001 - 계정 오류만 '아직 멈춤', 혼잡 등은 계정은 정상이라 다시 시작
+        except Exception as exc:  # noqa: BLE001 - 확인 요청이 성공해야만 다시 시작(네트워크 장애로 글이 실패하지 않게)
             if api_pause.is_account_block(exc):
                 log.info("Gemini 아직 막힘(일시정지 유지): %s", exc)
                 self._remind_pause()
-                return False
-            log.warning("확인 요청이 계정 오류가 아닌 이유로 실패, 다시 시작: %s", exc)
+            else:
+                log.warning("확인 요청 실패(계정 오류 아님), %s분 뒤 다시 확인: %s", PROBE_RETRY_SECONDS // 60, exc)
+                self._next_probe = self.clock() + PROBE_RETRY_SECONDS
+            return False
+        if state.get("since"):
+            db.stamp_paused_queued(self.conn, state["since"])   # 함께 기다린 글도 오래 멈췄으면 제도 변경 확인
         if self.pause.mark_resumed():
             since = api_pause.parse_time(state.get("since"))
             hours = int((api_pause._now() - since).total_seconds() // 3600) if since else 0
@@ -313,7 +318,8 @@ class Orchestrator:
             except Exception as exc:  # noqa: BLE001 - 다음 확인 때 다시
                 log.warning("작업 %s번 확인 질문 다시 보내기 실패: %s", job["id"], exc)
                 continue
-            db.save_checkpoint(self.conn, job["id"], "stale_hold", {**hold, "nonce": nonce, "asked": api_pause._iso(now)})
+            # 보내는 사이 예전 버튼으로 답했으면 그 답을 덮어쓰지 않는다(새 질문 버튼은 '지난 질문'으로 거절됨)
+            db.refresh_hold(self.conn, job["id"], hold.get("nonce", ""), {**hold, "nonce": nonce, "asked": api_pause._iso(now)})
 
     def handle_stale(self, a: StaleAction) -> str:
         """제도 변경 확인 질문의 버튼."""
