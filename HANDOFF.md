@@ -1301,3 +1301,10 @@
 - 일시정지: data/api_pause.json 없음, 12월 새 403 없음. 진행 중 작업 0개, jalcheck-worker active
 - 실행: `jobctl.py retry 83`, `retry 63` → 둘 다 '대기'. 실행기 재시작 안 함
 - 남은 재시도: 81,86(12-08) → 82,79 → 69,66 → 74,72 → 80,87
+
+## 2026-12-07 Gemini "대화 중간 시스템 지시"(Interactions API `system_input`) 검토: 적용 안 함 — 지시: 사용자("1", 오라클1 AI 소식 조치 제안 2) / 작업: Claude(오라클1), 코드 변경 없음
+- 출처: 구글 블로그 12-03 https://blog.google/innovation-and-ai/technology/developers-tools/gemini-api-mid-conversation-updates/ , 공식 문서 https://aistudio.google.com/docs/mid-conversation-instructions
+- 기능: Interactions API(v1beta, 공개 미리보기)에서 `previous_interaction_id`로 이어지는 대화 중간에 `system_input` 단계로 규칙·함수 도구(added_tools/removed_tools)를 바꿔도 앞부분 캐시 재사용. generateContent는 미지원. 지원 모델은 문서 기준 gemini-4-carbon·neon·hydrogen만(그 밖은 400). MCP·기본 도구(검색 등) 미지원. 넣은 system_input은 대화 끝까지 남고 지울 수 없음. 캐시가 자동인지 명시인지 문서에 없음. 별도 요금 없음(표준 입력 단가)
+- 잘체크와의 관계: 글 1편 = 같은 [자료]로 초안(최대 3)·검토·사실 확인·고치기·재대조를 역할만 바꿔 부르는 구조라 원리상 대상에 가까움
+- 적용 안 하는 이유: (1) 이미 명시적 자료 캐시(GEMINI_CACHE=1, 역할 지시는 with_role로 요청 앞에)로 같은 효과 (2) gemini-3.8-flash 미지원 → Gemini 4로 올려야 하고 Flex(50%) 지원 여부 확인 안 됨 (3) 대화가 이어지면 앞선 초안·검토 결과가 기록에 쌓여 입력 토큰 증가(지금은 자료+현재 글만) (4) 자동 캐시는 11-24 시험에서 23회 중 2회만 적중 (5) 미리보기라 사용법 변경 가능
+- 다시 볼 조건: 잘체크를 Gemini 4 모델로 옮기고 그 모델에서 Flex가 될 때. 12-12 캐시·Flex 1주 결과 판단(예약 914768)과는 별개
