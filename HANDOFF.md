@@ -1355,3 +1355,10 @@
 - 네이버 클립: 공개 업로드 API 없음(11-22·12-07 확인). 브라우저 자동 조작은 계정 제한·고장 위험으로 비추천.
 - 결정(사용자: "손해가 조금이라도 있으면 수동"): 둘 다 수동 유지. 이유: 심사 수고·탈락 가능, 로그인 재허락 필요, 서버에 채널 업로드 권한 보관(보안), 올리는 시각 선택 불가, 일부 화면 전용 설정 불가.
 - 다시 볼 조건: 사용자가 업로드 수고를 더 줄이고 싶다고 할 때. 클립 계속 여부는 12-15 평가 알림(1830e9)대로.
+
+## 2026-12-08 한국 통로 복구(에이서 우분투) — 지시: 사용자("1"), 작업: Claude(오라클1)
+- 원인: 2026-12-07 에이서(집 노트북)를 윈도우10 → 우분투 26.04로 다시 깔면서 윈도우 작업 스케줄러 "Korea Relay Tunnel"이 사라짐 → 오라클1 18081이 비어 통로 끊김(오라클2 `korea-relay-forward`는 정상이었음).
+- 복구: 에이서 systemd `korea-relay.service`(root, `/etc/korea-relay/key`, `ssh -N -R 127.0.0.1:18081 -o "PermitRemoteOpen=*:80 *:443"`, 끊기면 5초 뒤 재접속). 새 OpenSSH(10.2)라 웹 포트(80·443)만 허용 — 22번 거절 확인. 오라클1 authorized_keys의 옛 `korea-relay-laptop` 열쇠는 새 `korea-relay-acer` 열쇠로 교체(같은 제한), 백업 `~/.ssh/authorized_keys.bak-20261207-korea`. `scripts/korea_relay/setup_laptop.ps1`(윈도우용)은 이제 안 씀.
+- 확인: 통로 국가 KR, `relay_ready()` True, `fetch_sources`로 myhome.go.kr 읽힘.
+- 알아 둘 것: 에이서의 인터넷 회사 DNS(124.216.254.168)는 go.kr 일부를 SERVFAIL로 못 찾음. 프로그램은 오라클2에서 IP를 찾아 IP로 접속하므로 영향 없음(curl `--socks5-hostname`으로 시험하면 실패하니 `--socks5`+`--resolve`로 시험).
+- 별개 기존 문제: nhuf.molit.go.kr은 봇 User-Agent(jalcheck-bot)에 응답 안 함(일반 UA는 통로로 200, 3.5초) → 프로그램은 ReadTimeout. 통로와 무관, 고칠지는 사용자 선택.
