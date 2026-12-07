@@ -182,7 +182,10 @@ class Orchestrator:
             return None
         if not self.credit.allows():              # 무료 크레딧 바닥 + 유료 승인 없음: 대기 글은 그대로 두고 쉼
             if not self._credit_blocked:
-                log.info("무료 크레딧 바닥: 새 글 쓰기를 멈춤(텔레그램 답 또는 새 크레딧 대기)")
+                if self.credit.load().get("status") == "exhausted":
+                    log.info("무료 크레딧 바닥: 새 글 쓰기를 멈춤(텔레그램 답 또는 새 크레딧 대기)")
+                else:
+                    log.info("무료 크레딧 잔액 확인 전: 첫 확인까지 새 글 쓰기 대기")
                 self._credit_blocked = True
             return None
         self._credit_blocked = False
