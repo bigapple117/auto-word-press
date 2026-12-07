@@ -1367,3 +1367,8 @@
 - 원인: nhuf.molit.go.kr은 User-Agent에 "bot"이 들어가면 응답을 안 줌(`jalcheck-bot/0.1`·`(compatible; bot)` 15초 무응답, `jalcheck/0.1`·일반 브라우저는 3.5초 200).
 - 변경: `USER_AGENT`를 `Mozilla/5.0 (compatible; jalcheck/0.1; +https://jalcheck.com)`로(이름·주소로 출처는 계속 밝힘). 다른 사이트별 예외 목록은 만들지 않음(하드코딩 방지).
 - 확인: pytest 930 통과. 통로 경유 nhuf 3,671자·myhome·nts·korea.kr 읽힘. kosaf·gov.kr·bokjiro·ei 첫 화면은 예전 이름으로도 똑같이 실패(자바스크립트 화면·주소 이동 등, 이번 변경과 무관). `data/worktrees/night`(옛 브랜치)는 건드리지 않음.
+
+## 2026-12-08 한국 통로 끊김 텔레그램 알림 — 지시: 사용자("1"), 작업: Claude(오라클1)
+- 왜: 에이서 재설치로 통로가 하루 가까이 끊겼는데 아무도 몰랐음(source_fetcher는 조용히 Gemini 대신 읽기로 넘어감).
+- `src/relay_watch.py` + 실행기 스레드 `relay-watch`: 10분마다 `relay_ready()`(에이서까지 SOCKS 인사), 1시간 넘게 계속 끊기면 텔레그램 한 번, 다시 이어지면 복구 알림. 상태 `data/relay_watch.json`. 알림 전송 실패 시 다음 확인 때 재시도. Gemini 사용 없음(크레딧 바닥이어도 동작).
+- 확인: pytest 935 통과(tests/test_relay_watch.py 5개). 에이서 korea-relay를 잠깐 멈추면 relay_ready False, 다시 켜면 True.

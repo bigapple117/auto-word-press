@@ -32,7 +32,7 @@ from src.content_schema import MasterContent
 from src.pipeline import (PipelineError, Services, gather_sources, gathered_usable, job_dir, make_content,
                           make_draft, make_tts, make_video,
                           pick_media, request_approval, sources_from)
-from src import api_pause, auto_refresh, credit_gate, daily_guard, freshness, news_gate, refresh, source_watch, topic_service
+from src import api_pause, auto_refresh, credit_gate, daily_guard, freshness, news_gate, refresh, relay_watch, source_watch, topic_service
 from src.daily_guard import DailyGuard
 from src.telegram_notifier import CreditAction, Decision, NextAction, RefreshCommand, StaleAction, TelegramError, TopicAction
 from src.wp_client import WPError
@@ -943,6 +943,19 @@ def run_forever(services: Services, stop: threading.Event | None = None) -> None
                     log.exception("근거 페이지 감시 오류")
 
         threading.Thread(target=source_check, name="source-watch", daemon=True).start()
+
+        def relay_check() -> None:
+            """10분마다 한국 통로(에이서 경유)를 확인해 1시간 넘게 끊기면 알리고, 다시 이어지면 알린다."""
+            deps = relay_watch.Deps(services.telegram, settings.data_dir)
+            while not stop.wait(relay_watch.CHECK_SECONDS):
+                try:
+                    note = relay_watch.check(deps)
+                    if note:
+                        log.info("한국 통로: %s", note.splitlines()[0])
+                except Exception:  # noqa: BLE001
+                    log.exception("한국 통로 확인 오류")
+
+        threading.Thread(target=relay_check, name="relay-watch", daemon=True).start()
         worker = Orchestrator(main_conn, services)
         log.info("실행기 시작")
         try:
