@@ -1314,3 +1314,10 @@
 - 작업 104는 갱신 작업(mode blog)이라 쇼츠 영상이 만들어지지 않음 → 고칠 영상 없음
 - 변경: templates/prompt_template.py 쇼츠 규칙과 SHORTS_SYSTEM_INSTRUCTION에 '전액·누구나·모두' 같은 범위 말은 조건과 같은 문장에, 문장마다 그 자체로 맞아야 함(첫 장면 대비 이유 포함)
 - 시험(작업 104 글, 저장 안 함): 첫 대사 '셋째면 무조건 전액일까요? 기초부터 다 구간까지만 등록금 필수경비 전액입니다.', 제목 '셋째면 등록금 다 공짜인 줄 알았죠? 다자녀 국가장학금 기준'. pytest 913 통과
+
+## 2026-12-07 다른 모델 검토: Gemini 4 가격 확인 (지시: 사용자 질문 / 작업: Claude, 읽기 전용·코드 변경 없음)
+- 지금까지 다른 회사 API(GPT·Claude 등)와 품질·비용을 비교한 적은 없음(11-02 openai는 유료라 제외했을 뿐). 비교는 Gemini 3.8/3.6/lite끼리만.
+- 우리 API 키로 쓸 수 있는 Gemini 4: argon·carbon·neon·hydrogen(generateContent·batch 지원, **createCachedContent 없음** → 명시적 자료 캐시 불가, 가격표도 'implicit only').
+- 공식 가격표(aistudio.google.com/docs/pricing, 100만 토큰당 입력/출력, 일반 요금): 3.8·3.6 Flash $0.75/$3.75 → **2027-01-01부터 $1.50/$7.50(두 배 확정, Flex·캐시도 두 배)**. hydrogen $1.50/$7.50(Flex $0.75/$3.75, 무료 등급 있음), neon $3/$15(무료 없음), carbon $4/$20, argon은 폐기 예정(12-15부터 carbon으로 자동 연결).
+- 뜻: 1월부터 hydrogen 가격 = 3.8 Flash 가격. 3.8 Flash 그대로면 1편 약 254원 → 약 2배, 월 $10 한도로 약 25~30편만 가능(필요 약 62편).
+- 미확인: hydrogen 한국어 글 품질·혼잡 정도·실제 토큰 수(생각 토큰), 무료 등급 한도.
