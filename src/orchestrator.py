@@ -32,9 +32,9 @@ from src.content_schema import MasterContent
 from src.pipeline import (PipelineError, Services, gather_sources, gathered_usable, job_dir, make_content,
                           make_draft, make_tts, make_video,
                           pick_media, request_approval, sources_from)
-from src import api_pause, auto_refresh, daily_guard, freshness, news_gate, refresh, source_watch, topic_service
+from src import api_pause, auto_refresh, credit_gate, daily_guard, freshness, news_gate, refresh, source_watch, topic_service
 from src.daily_guard import DailyGuard
-from src.telegram_notifier import Decision, NextAction, RefreshCommand, StaleAction, TelegramError, TopicAction
+from src.telegram_notifier import CreditAction, Decision, NextAction, RefreshCommand, StaleAction, TelegramError, TopicAction
 from src.wp_client import WPError
 from src.youtube_kit import MAX_REPORTED_NUMBERS, build_upload_kit, numbers_missing_from_post
 
@@ -49,7 +49,7 @@ NEXT_DEBOUNCE_SECONDS = 3.0                # [다음 글]을 이 안에 또 누�
 PROBE_RETRY_SECONDS = 15 * 60              # 확인 요청 자체가 네트워크 등으로 실패했을 때 다시 볼 간격
 HOLD_CHECK_SECONDS = 10 * 60               # 제도 변경 확인 질문에 답이 없는지 보는 간격
 NAMES = {"stale": "확인", "publish": "발행", "force": "발행", "hold": "보류", "cancel": "취소", "register": "주제 등록", "more": "새 후보",
-         "next": "다음 글"}
+         "next": "다음 글", "credit": "크레딧"}
 
 
 class _HeldForCheck(Exception):
@@ -76,6 +76,8 @@ class Orchestrator:
         self.pause = api_pause.PauseState(services.settings.data_dir)   # Gemini 계정 오류로 멈춤(파일, 재시작해도 유지)
         self._next_probe = 0.0                    # 멈춘 동안 다음 확인 시각
         self._next_hold_check = 0.0               # 제도 변경 확인 질문 다시 알림을 볼 시각
+        self.credit = credit_gate.CreditGate(services.settings.data_dir, getattr(services.settings, "credit_gate", True))   # 무료 크레딧 바닥이면 새 글 안 씀
+        self._credit_blocked = False              # 바닥으로 멈춘 것을 로그에 한 번만 남김
 
     # ---------- 작업 처리 ----------
     def _advance(self, job_id: int, status: str) -> None:
@@ -178,6 +180,12 @@ class Orchestrator:
                 self._record_failure(job, exc)
         if self.clock() < self.busy_until:
             return None
+        if not self.credit.allows():              # 무료 크레딧 바닥 + 유료 승인 없음: 대기 글은 그대로 두고 쉼
+            if not self._credit_blocked:
+                log.info("무료 크레딧 바닥: 새 글 쓰기를 멈춤(텔레그램 답 또는 새 크레딧 대기)")
+                self._credit_blocked = True
+            return None
+        self._credit_blocked = False
         if not self._api_ready():
             return None
         self._remind_holds()
@@ -330,6 +338,12 @@ class Orchestrator:
                  "cancel": "취소했습니다"}
         self.svc.telegram.mark_done(a.message_id, f"[작업 {a.job_id}] {notes[a.choice]}.")
         return notes[a.choice]
+
+    def handle_credit(self, a: CreditAction) -> str:
+        """무료 크레딧 바닥 질문의 버튼."""
+        note = self.credit.choose(a.nonce, a.choice)
+        log.info("크레딧 질문 답(%s): %s", a.choice, note)
+        return note
 
     def _record_failure(self, job: dict[str, Any], exc: Exception) -> None:
         log.error("작업 %s번 실패", job["id"], exc_info=exc)
@@ -750,6 +764,8 @@ class Orchestrator:
                     note = self.handle_topic(d)
                 elif isinstance(d, StaleAction):
                     note = self.handle_stale(d)
+                elif isinstance(d, CreditAction):
+                    note = self.handle_credit(d)
                 else:
                     note = self.handle_decision(d)
             except Exception as exc:  # noqa: BLE001 - 버튼 하나의 실패가 수신을 멈추지 않게
@@ -824,17 +840,40 @@ def run_forever(services: Services, stop: threading.Event | None = None) -> None
 
         listener = threading.Thread(target=listen, name="telegram-listener", daemon=True)
         listener.start()
+        credit = credit_gate.CreditGate(settings.data_dir, settings.credit_gate)
+
+        def credit_check() -> None:
+            """한 시간마다 무료 크레딧 잔액 확인. 바닥이면 묻고, 새 크레딧이 들어오면 다시 시작(credit_gate)."""
+            conn = db.connect(settings.db_path)
+            deps = credit_gate.Deps(credit, settings.gemini_monthly_credit_usd, services.telegram,
+                                    awaiting=lambda: len(db.list_jobs(conn, status="awaiting_approval", limit=500)),
+                                    probe=getattr(services.generator, "probe", None))
+            while not stop.is_set():          # 켜지자마자 한 번 확인
+                try:
+                    note = credit_gate.check(deps)
+                    if note:
+                        log.info("%s", note)
+                except Exception:  # noqa: BLE001
+                    log.exception("크레딧 확인 오류")
+                stop.wait(credit_gate.CHECK_SECONDS)
+
+        if settings.credit_gate:
+            threading.Thread(target=credit_check, name="credit-check", daemon=True).start()
 
         def weekly_topics() -> None:
             """주 1회 블로그 주제 후보(월요일 오전, 한국 시간)와 주제 자동 등록. 실패해도 글 작성·승인 버튼과 무관."""
             deps = topic_service.TopicDeps(settings, services.search, services.generator, services.telegram)
             while not stop.wait(topic_service.CHECK_SECONDS):
+                if not credit.allows():           # 무료 크레딧 바닥: 주제 찾기도 Gemini를 씀
+                    continue
                 try:
                     note = topic_service.run_weekly_if_due(deps)
                     if note:
                         log.info("주간 주제 후보: %s", note)
                 except Exception:  # noqa: BLE001
                     log.exception("주간 주제 후보 확인 오류")
+                if not credit.allows():           # 주간 후보를 만드는 사이 바닥으로 바뀌었을 수 있음
+                    continue
                 try:   # 대기 글이 줄면 회차(오전 9시·오후 3시)마다 자동 등록
                     note = topic_service.auto_register_if_due(deps)
                     if note:
@@ -875,6 +914,8 @@ def run_forever(services: Services, stop: threading.Event | None = None) -> None
             """하루 한 번(오전 10시 이후) 발행된 글의 '다시 볼 날짜'를 정하고 지난 글을 알린다. 글은 고치지 않는다."""
             deps = freshness.Deps(services.wp, services.generator, services.telegram, settings.data_dir)
             while not stop.wait(freshness.CHECK_SECONDS):
+                if not credit.allows():
+                    continue
                 try:
                     note = freshness.run_if_due(deps)
                     if note:
@@ -889,6 +930,8 @@ def run_forever(services: Services, stop: threading.Event | None = None) -> None
             deps = source_watch.Deps(services.wp, services.generator, services.telegram, settings.data_dir,
                                      lambda: db.connect(settings.db_path))
             while not stop.wait(source_watch.CHECK_SECONDS):
+                if not credit.allows():
+                    continue
                 try:
                     note = source_watch.run_if_due(deps)
                     if note:

@@ -2,7 +2,7 @@
 
 결제 내보내기 표(billing_export.gcp_billing_export_v1_*)에서 날짜(KST)·SKU별 사용량·금액·크레딧을 뽑는다.
 Flex(할인) 요청이 따로 SKU로 잡히는지, 일반 단가와 비교하려고 만듦(2026-12-05).
-읽기 전용: 서비스 계정(.env GOOGLE_SERVICE_ACCOUNT_FILE)으로 쿼리만 한다. 새 라이브러리 없이 google-auth + REST.
+읽기 전용: 조회는 src/billing.py(서비스 계정 .env GOOGLE_SERVICE_ACCOUNT_FILE).
 
     .venv/bin/python scripts/billing_report.py            # 이번 달
     .venv/bin/python scripts/billing_report.py --since 2026-11-01
@@ -10,45 +10,29 @@ Flex(할인) 요청이 따로 SKU로 잡히는지, 일반 단가와 비교하려
 from __future__ import annotations
 
 import argparse
-import os
 import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from google.auth.transport.requests import AuthorizedSession
-from google.oauth2 import service_account
-
 ROOT = Path(__file__).resolve().parent.parent
-PROJECT = "gen-lang-client-0069015358"
-DATASET = "billing_export"
-API = f"https://bigquery.googleapis.com/bigquery/v2/projects/{PROJECT}"
+sys.path.insert(0, str(ROOT))
+from src.billing import API, DATASET, PROJECT, BillingError, query, session  # noqa: E402
+
 KST = timezone(timedelta(hours=9))
 
 
-def _key_file() -> str:
-    path = os.environ.get("GOOGLE_SERVICE_ACCOUNT_FILE", "")
-    if not path:
-        for line in (ROOT / ".env").read_text(encoding="utf-8").splitlines():
-            if line.startswith("GOOGLE_SERVICE_ACCOUNT_FILE="):
-                path = line.split("=", 1)[1].strip().strip('"')
-    if not path:
-        sys.exit("GOOGLE_SERVICE_ACCOUNT_FILE 설정이 없습니다")
-    return str(path if Path(path).is_absolute() else ROOT / path)
+def _session():
+    try:
+        return session()
+    except BillingError as exc:
+        sys.exit(str(exc))
 
 
-def _session() -> AuthorizedSession:
-    cred = service_account.Credentials.from_service_account_file(
-        _key_file(), scopes=["https://www.googleapis.com/auth/bigquery"])
-    return AuthorizedSession(cred)
-
-
-def _query(s: AuthorizedSession, sql: str) -> list[list[str]]:
-    r = s.post(f"{API}/queries", json={"query": sql, "useLegacySql": False,
-                                       "timeoutMs": 60000, "location": "US"})
-    j = r.json()
-    if r.status_code != 200:
-        sys.exit(f"쿼리 실패 {r.status_code}: {j.get('error', {}).get('message')}")
-    return [[c["v"] for c in row["f"]] for row in j.get("rows", [])]
+def _query(s, sql: str) -> list[list[str]]:
+    try:
+        return query(s, sql)
+    except BillingError as exc:
+        sys.exit(str(exc))
 
 
 def main() -> None:

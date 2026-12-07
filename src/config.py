@@ -43,6 +43,16 @@ def _env_int(name: str, default: int) -> int:
         raise ValueError(f"{name} 값은 숫자여야 합니다: {raw!r}") from exc
 
 
+def _env_float(name: str, default: float) -> float:
+    raw = _env(name)
+    if not raw:
+        return default
+    try:
+        return float(raw)
+    except ValueError as exc:
+        raise ValueError(f"{name}는 숫자여야 합니다: {raw!r}") from exc
+
+
 def _env_path(name: str, default: Path) -> Path:
     raw = _env(name)
     if not raw:
@@ -64,6 +74,9 @@ class Settings:
     gemini_second_model: str = "gemini-3.6-flash"   # 1순위가 한도 초과·혼잡일 때 블로그를 쓰는 차선
     gemini_flex: bool = True   # 뒤에서 도는 글 작업은 Flex 요금(절반 가격, 응답 몇 분 지연 가능)으로 먼저 요청
     gemini_cache: bool = False  # 글 한 편의 [자료]를 Gemini 캐시에 올려 초안·검토·사실 확인이 함께 읽음(시험 중, 기본 끔)
+    # 무료 크레딧(월 10달러)이 바닥나면 Gemini 자동 작업을 멈추고 텔레그램으로 유료 사용 여부를 묻는다(src/credit_gate.py)
+    credit_gate: bool = True
+    gemini_monthly_credit_usd: float = 10.0
 
     # 무료 스톡 이미지·영상
     pexels_api_key: str = ""
@@ -141,6 +154,8 @@ def load_settings(env_file: Path | None = None) -> Settings:
         gemini_second_model=_env("GEMINI_SECOND_MODEL", d.gemini_second_model),
         gemini_flex=_env("GEMINI_FLEX", "1") not in ("0", "false", "off", "no"),
         gemini_cache=_env("GEMINI_CACHE", "0") not in ("0", "false", "off", "no", ""),
+        credit_gate=_env("CREDIT_GATE", "1") not in ("0", "false", "off", "no"),
+        gemini_monthly_credit_usd=_env_float("GEMINI_MONTHLY_CREDIT_USD", d.gemini_monthly_credit_usd),
         pexels_api_key=_env("PEXELS_API_KEY"),
         pixabay_api_key=_env("PIXABAY_API_KEY"),
         naver_client_id=_env("NAVER_CLIENT_ID"),

@@ -42,6 +42,9 @@ _NEXT_CALLBACK = re.compile(r"^n:(\d{1,12}):([0-9a-f]{16})$")
 # 오래 멈췄던 글의 제도 변경 확인 질문(api_pause): s:k/l/x(그대로 쓰기/나중에/취소):작업:질문 번호:서명
 _STALE_CALLBACK = re.compile(r"^s:([klx]):(\d{1,12}):([0-9a-f]{8}):([0-9a-f]{16})$")
 STALE_ACTIONS = {"k": "keep", "l": "later", "x": "cancel"}
+# 무료 크레딧 바닥 질문(credit_gate): g:p/w(유료로 계속/기다리기):질문 번호:서명
+_CREDIT_CALLBACK = re.compile(r"^g:([pw]):([0-9a-f]{8}):([0-9a-f]{16})$")
+CREDIT_ACTIONS = {"p": "paid", "w": "wait"}
 TITLE_MAX, SUMMARY_MAX, WARNING_MAX, WARNINGS_MAX = 200, 500, 300, 8
 TOPIC_MESSAGE_MAX = 3900           # 텔레그램 한 메시지 4096자 한도보다 여유 있게
 MAX_VIDEO_BYTES = 49_000_000        # 봇 API 업로드 한도 50MB
@@ -105,6 +108,16 @@ class StaleAction:
     callback_id: str
     message_id: int | None
     action: str = "stale"
+
+
+@dataclass(frozen=True)
+class CreditAction:
+    """무료 크레딧 바닥 질문 버튼: paid(유료로 계속 쓰기) / wait(크레딧 기다리기)."""
+    choice: str
+    nonce: str
+    callback_id: str
+    message_id: int | None
+    action: str = "credit"
 
 
 @dataclass(frozen=True)
@@ -246,6 +259,30 @@ class TelegramNotifier:
         self._call("sendMessage", json={"chat_id": self.chat_id, "text": "\n".join(lines), "parse_mode": "HTML",
                                         "disable_web_page_preview": True, "reply_markup": keyboard})
         return nonce
+
+    def credit_callback(self, code: str, nonce: str) -> str:
+        payload = f"g:{code}:{nonce}"
+        return f"{payload}:{self._sign(payload)}"          # 약 29바이트
+
+    def parse_credit_callback(self, data: str) -> tuple[str, str] | None:
+        """(답, 질문 번호). 형식이 틀리거나 서명이 안 맞으면 None."""
+        m = _CREDIT_CALLBACK.fullmatch(data or "")
+        if not m:
+            return None
+        code, nonce, sig = m.groups()
+        if not hmac.compare_digest(sig, self._sign(f"g:{code}:{nonce}")):
+            return None
+        return CREDIT_ACTIONS[code], nonce
+
+    def send_credit_question(self, text: str, nonce: str) -> int:
+        """무료 크레딧 바닥 질문(본문은 credit_gate.question_text가 만든 HTML)."""
+        keyboard = {"inline_keyboard": [[
+            {"text": "유료로 계속 쓰기", "callback_data": self.credit_callback("p", nonce)},
+            {"text": "크레딧 기다리기", "callback_data": self.credit_callback("w", nonce)},
+        ]]}
+        res = self._call("sendMessage", json={"chat_id": self.chat_id, "text": text, "parse_mode": "HTML",
+                                              "disable_web_page_preview": True, "reply_markup": keyboard})
+        return int((res or {}).get("message_id") or 0)
 
     def parse_next_callback(self, data: str) -> int | None:
         m = _NEXT_CALLBACK.fullmatch(data or "")
@@ -462,13 +499,13 @@ class TelegramNotifier:
     # ----- 받기 -----
     def poll_decisions(self, offset: int | None,
                        wait_seconds: int = 25
-                       ) -> tuple[list[Decision | TopicAction | NextAction | RefreshCommand | StaleAction], int | None]:
+                       ) -> tuple[list[Decision | TopicAction | NextAction | RefreshCommand | StaleAction | CreditAction], int | None]:
         """버튼 응답과 '갱신 80' 글자 명령을 가져온다. (결정 목록, 다음 offset). 우리 대화방·우리 서명이 아닌 것은 버린다."""
         params: dict[str, Any] = {"timeout": wait_seconds, "allowed_updates": ["callback_query", "message"]}
         if offset is not None:
             params["offset"] = offset
         updates = self._call("getUpdates", timeout=wait_seconds + 15, json=params)
-        decisions: list[Decision | TopicAction | NextAction | RefreshCommand | StaleAction] = []
+        decisions: list[Decision | TopicAction | NextAction | RefreshCommand | StaleAction | CreditAction] = []
         next_offset = offset
         for u in updates:
             next_offset = int(u["update_id"]) + 1
@@ -485,6 +522,10 @@ class TelegramNotifier:
                 after = self.parse_next_callback(cq.get("data", ""))
                 if after is not None:
                     decisions.append(NextAction(after, cq.get("id", ""), msg.get("message_id")))
+                    continue
+                credit = self.parse_credit_callback(cq.get("data", ""))
+                if credit:
+                    decisions.append(CreditAction(credit[0], credit[1], cq.get("id", ""), msg.get("message_id")))
                     continue
                 stale = self.parse_stale_callback(cq.get("data", ""))
                 if stale:
