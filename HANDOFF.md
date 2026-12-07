@@ -1362,3 +1362,8 @@
 - 확인: 통로 국가 KR, `relay_ready()` True, `fetch_sources`로 myhome.go.kr 읽힘.
 - 알아 둘 것: 에이서의 인터넷 회사 DNS(124.216.254.168)는 go.kr 일부를 SERVFAIL로 못 찾음. 프로그램은 오라클2에서 IP를 찾아 IP로 접속하므로 영향 없음(curl `--socks5-hostname`으로 시험하면 실패하니 `--socks5`+`--resolve`로 시험).
 - 별개 기존 문제: nhuf.molit.go.kr은 봇 User-Agent(jalcheck-bot)에 응답 안 함(일반 UA는 통로로 200, 3.5초) → 프로그램은 ReadTimeout. 통로와 무관, 고칠지는 사용자 선택.
+
+## 2026-12-08 접속 이름에서 "bot" 제거 — 지시: 사용자("1"), 작업: Claude(오라클1)
+- 원인: nhuf.molit.go.kr은 User-Agent에 "bot"이 들어가면 응답을 안 줌(`jalcheck-bot/0.1`·`(compatible; bot)` 15초 무응답, `jalcheck/0.1`·일반 브라우저는 3.5초 200).
+- 변경: `USER_AGENT`를 `Mozilla/5.0 (compatible; jalcheck/0.1; +https://jalcheck.com)`로(이름·주소로 출처는 계속 밝힘). 다른 사이트별 예외 목록은 만들지 않음(하드코딩 방지).
+- 확인: pytest 930 통과. 통로 경유 nhuf 3,671자·myhome·nts·korea.kr 읽힘. kosaf·gov.kr·bokjiro·ei 첫 화면은 예전 이름으로도 똑같이 실패(자바스크립트 화면·주소 이동 등, 이번 변경과 무관). `data/worktrees/night`(옛 브랜치)는 건드리지 않음.

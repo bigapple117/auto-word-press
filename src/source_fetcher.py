@@ -22,7 +22,9 @@ import certifi
 import charset_normalizer
 import urllib3
 
-USER_AGENT = "Mozilla/5.0 (compatible; jalcheck-bot/0.1; +https://jalcheck.com)"
+# 이름에 "bot"이 들어가면 응답을 안 주는 기관 사이트가 있음(nhuf.molit.go.kr, 2026-12-08 확인).
+# 누가 접속하는지는 jalcheck 이름과 주소로 계속 밝힌다.
+USER_AGENT = "Mozilla/5.0 (compatible; jalcheck/0.1; +https://jalcheck.com)"
 MAX_BYTES = 3_000_000
 MAX_REDIRECTS = 5
 DEFAULT_MAX_CHARS = 12_000
