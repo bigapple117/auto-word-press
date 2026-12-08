@@ -1388,4 +1388,4 @@
 - 설정(.env): `YOUTUBE_AUTO_UPLOAD`(기본 0=꺼짐), `YOUTUBE_CATEGORY_ID`, `YOUTUBE_AI_LABEL`. 꺼져 있으면 예전 수동 키트 그대로.
 - 리뷰: Codex gpt-6-astra high 3회(지적 4건 모두 실제 → 수정, 3차 통과). pytest 955 통과.
 - 남은 일(사용자 PC, 퇴근 후·주말): GCP jalcheck 프로젝트에서 YouTube Data API v3 사용 → OAuth 동의 화면 외부·프로덕션 게시(테스트 상태면 7일마다 로그인 만료) → 데스크톱 OAuth 클라이언트 JSON을 그램 거쳐 `secrets/youtube_client.json`으로 → `youtube_auth.py url`/`finish` → `inspect`로 기존 영상 분류·AI 표시 확인해 .env 설정 → `test`로 비공개 시험 → 심사 신청(답변은 Claude가 작성) → 통과 후 `YOUTUBE_AUTO_UPLOAD=1` + 실행기 재시작(사용자 확인 후).
-- 미정: 사용자가 '관련 영상 연결'을 쓰는지(쓰면 자동 업로드 뒤 스튜디오에서 직접 설정).
+- 관련 영상 연결: 사용자 안 씀(12-08 확인) → 자동 업로드의 실제 단점 아님.
