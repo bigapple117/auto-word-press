@@ -1389,6 +1389,7 @@
 - 리뷰: Codex gpt-6-astra high 3회(지적 4건 모두 실제 → 수정, 3차 통과). pytest 955 통과.
 - 남은 일(사용자 PC, 퇴근 후·주말): GCP jalcheck 프로젝트에서 YouTube Data API v3 사용 → OAuth 동의 화면 외부·프로덕션 게시(테스트 상태면 7일마다 로그인 만료) → 데스크톱 OAuth 클라이언트 JSON을 그램 거쳐 `secrets/youtube_client.json`으로 → `youtube_auth.py url`/`finish` → `inspect`로 기존 영상 분류·AI 표시 확인해 .env 설정 → `test`로 비공개 시험 → 심사 신청(답변은 Claude가 작성) → 통과 후 `YOUTUBE_AUTO_UPLOAD=1` + 실행기 재시작(사용자 확인 후).
 - 12-08 진행: API 사용·OAuth 동의 화면 외부·프로덕션 게시(브랜딩: 홈 jalcheck.com, 개인정보 /privacy-policy/, 로고 없음)·데스크톱 클라이언트(jalcheck-uploader, 번호 914364912522) 완료. 로그인 토큰 저장(채널 jalcheck). 기존 영상 분류 26·AI 표시 없음 → .env `YOUTUBE_CATEGORY_ID=26`, `YOUTUBE_AI_LABEL=0`, `YOUTUBE_AUTO_UPLOAD=0`. 비공개 시험 업로드 성공(Fd3wU75OzHQ, 지워도 됨). 다음: 심사 신청(`docs/youtube_audit_answers.md`) → 통과 메일 → 켜기.
+- 12-08 심사 준비(사용자 "ㅇ"): 개인정보처리방침(글 3)에 7항 'YouTube API 서비스 이용'(한/영, YouTube 약관·Google 방침 링크, 철회 후 7일 안 삭제) 추가, 이용약관 페이지 새로 만듦(글 436, /terms/), 하단(template part 50)에 '이용약관' 링크. 백업 `data/backups/wp_post_{3,50}_20261208.html`. 약속에 맞춰 토큰 갱신이 invalid_grant(철회)면 토큰 파일을 바로 지움. 심사 첨부 파일 `data/youtube_audit/`(PC 다운로드\\youtube_audit에도 복사).
 - 관련 영상 연결: 사용자 안 씀(12-08 확인) → 자동 업로드의 실제 단점 아님.
 
 ## 2026-12-08 수동 글: 위험성평가 과태료 (오라클1 risk-kit 홍보)

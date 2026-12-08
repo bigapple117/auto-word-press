@@ -64,6 +64,9 @@ def load_credentials(path: Path = TOKEN_FILE) -> Any:
         try:
             creds.refresh(Request())
         except RefreshError as exc:   # 허락 취소·비밀번호 변경 등 → 다시 로그인 필요
+            if "invalid_grant" in str(exc):
+                # 허락이 취소된 권한 정보는 바로 지운다(개인정보처리방침 7항: 철회 후 7일 안 삭제 약속)
+                path.unlink(missing_ok=True)
             raise YouTubeError("유튜브 로그인이 풀림(다시 허락 필요)") from exc
         save_token(creds, path)
     return creds

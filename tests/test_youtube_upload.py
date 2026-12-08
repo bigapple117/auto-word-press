@@ -83,3 +83,28 @@ def test_token_file_is_private(tmp_path):
 
 def test_shorts_url():
     assert shorts_url("abc") == "https://youtube.com/shorts/abc"
+
+
+def test_revoked_token_is_deleted(tmp_path, monkeypatch):
+    from google.auth.exceptions import RefreshError
+    from google.oauth2.credentials import Credentials
+    from src import youtube_upload as yu
+    tok = tmp_path / "t.json"
+    tok.write_text('{"refresh_token":"r","client_id":"c","client_secret":"s","token":"x","expiry":"2000-01-01T00:00:00Z"}')
+    monkeypatch.setattr(Credentials, "refresh", lambda self, req: (_ for _ in ()).throw(
+        RefreshError("invalid_grant: Token has been expired or revoked.")))
+    with pytest.raises(yu.YouTubeError):
+        yu.load_credentials(tok)
+    assert not tok.exists()
+
+
+def test_transient_refresh_error_keeps_token(tmp_path, monkeypatch):
+    from google.auth.exceptions import RefreshError
+    from google.oauth2.credentials import Credentials
+    from src import youtube_upload as yu
+    tok = tmp_path / "t.json"
+    tok.write_text('{"refresh_token":"r","client_id":"c","client_secret":"s","token":"x","expiry":"2000-01-01T00:00:00Z"}')
+    monkeypatch.setattr(Credentials, "refresh", lambda self, req: (_ for _ in ()).throw(RefreshError("server_error")))
+    with pytest.raises(yu.YouTubeError):
+        yu.load_credentials(tok)
+    assert tok.exists()
