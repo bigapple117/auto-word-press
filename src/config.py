@@ -114,6 +114,11 @@ class Settings:
     fonts_dir: Path = field(default=ROOT / "assets" / "fonts")
     music_file: Path = field(default=ROOT / "assets" / "music" / "daily-beetle.mp3")   # 출처 표기: youtube_kit
 
+    # 유튜브 쇼츠 자동 업로드(src/youtube_upload.py). 구글 심사 통과 전에는 영상이 비공개로 잠겨 끔(기본)
+    youtube_auto_upload: bool = False
+    youtube_category_id: str = ""     # 이미 올린 영상과 같게(scripts/youtube_auth.py inspect로 확인)
+    youtube_ai_label: bool = False    # '변경되거나 합성된 콘텐츠' 표시
+
     @property
     def db_path(self) -> Path:
         return self.data_dir / "jobs.sqlite3"
@@ -176,4 +181,7 @@ def load_settings(env_file: Path | None = None) -> Settings:
         ffprobe_bin=_env_path("FFPROBE_BIN", d.ffprobe_bin),
         fonts_dir=_env_path("FONTS_DIR", d.fonts_dir),
         music_file=_env_path("MUSIC_FILE", d.music_file),
+        youtube_auto_upload=_env("YOUTUBE_AUTO_UPLOAD", "0") not in ("0", "false", "off", "no", ""),
+        youtube_category_id=_env("YOUTUBE_CATEGORY_ID"),
+        youtube_ai_label=_env("YOUTUBE_AI_LABEL", "0") not in ("0", "false", "off", "no", ""),
     )

@@ -1351,6 +1351,7 @@
 - 2026-12-07: 실행기는 다른 대화가 01:07 UTC 재시작해 이 규칙 적용됨(작업 83부터). 작업 63 쇼츠는 사실 문제 없으나 hook '임신 확인했다면?'이 제목 첫 구절과 같음(규칙 있어도 발생). 12-24 비교(bd4527) 때 자주 생기면 자동 검사(제목·hook 겹침 시 경고) 넣을지 결정
 
 ## 2026-12-07 쇼츠·클립 자동 업로드 검토 → 수동 유지 (지시: 사용자 질문 / 작업: Claude, 코드 변경 없음)
+- **12-08 번복**: 사용자가 유튜브만 자동화 선택("2"). 아래 「2026-12-08 유튜브 쇼츠 자동 업로드(기본 꺼짐)」 참고. 클립은 수동 유지.
 - 유튜브: Data API videos.insert로 가능(무료, 1편 약 100단위/하루 10,000). 단 2020-07-28 이후 만든 미심사 프로젝트는 업로드 영상이 비공개로 잠김 → 심사 필요.
 - 네이버 클립: 공개 업로드 API 없음(11-22·12-07 확인). 브라우저 자동 조작은 계정 제한·고장 위험으로 비추천.
 - 결정(사용자: "손해가 조금이라도 있으면 수동"): 둘 다 수동 유지. 이유: 심사 수고·탈락 가능, 로그인 재허락 필요, 서버에 채널 업로드 권한 보관(보안), 올리는 시각 선택 불가, 일부 화면 전용 설정 불가.
@@ -1379,3 +1380,12 @@
 - 일시정지: data/api_pause.json 없음, credit_gate ok(남은 약 11,000원, 12-07 23:25 UTC 확인). 대기·진행 중 작업 0개, jalcheck-worker active
 - 실행: `jobctl.py retry 81`, `retry 86` → 둘 다 '대기'. 실행기 재시작 안 함
 - 남은 재시도: 82,79(12-09) → 69,66 → 74,72 → 80,87
+
+## 2026-12-08 유튜브 쇼츠 자동 업로드(기본 꺼짐) — 지시: 사용자("2", "ㅇ") / 작업: Claude(오라클2)
+- 왜: 사용자가 손으로 하던 쇼츠 업로드를 줄이려고. 조회수·수익 손해 근거는 못 찾음. API로 못 하는 것: '관련 영상' 연결(필요하면 스튜디오에서 직접). 클립은 공개 API 없어 수동 유지.
+- 구조: `src/youtube_upload.py`(OAuth 토큰 `secrets/youtube_token.json` 0600, 권한 youtube.upload·readonly만, 이어 올리기 방식), `scripts/youtube_auth.py`(url/finish/inspect/test). 발행 후 `send_upload_kit`가 클립 키트를 보내고 작업을 `checkpoint.youtube`에 'queued'로 기록 → 전용 스레드 `youtube-upload`가 처리(텔레그램 듣기 안 막음).
+- 상태: queued → uploading → done / failed / skipped. uploading·failed·skipped는 자동으로 다시 올리지 않음(중복 방지, 사용자에게 스튜디오 확인 후 직접 올리기 안내). 올리기 직전 쇼츠 숫자를 글과 엄격 대조(한 자리 숫자 포함, 대조 실패도 차단) → 다르면 skipped + 직접 올리기 안내. 장부 기록 실패 시엔 안내 없이 queued 유지, 60초 뒤 재시도.
+- 설정(.env): `YOUTUBE_AUTO_UPLOAD`(기본 0=꺼짐), `YOUTUBE_CATEGORY_ID`, `YOUTUBE_AI_LABEL`. 꺼져 있으면 예전 수동 키트 그대로.
+- 리뷰: Codex gpt-6-astra high 3회(지적 4건 모두 실제 → 수정, 3차 통과). pytest 955 통과.
+- 남은 일(사용자 PC, 퇴근 후·주말): GCP jalcheck 프로젝트에서 YouTube Data API v3 사용 → OAuth 동의 화면 외부·프로덕션 게시(테스트 상태면 7일마다 로그인 만료) → 데스크톱 OAuth 클라이언트 JSON을 그램 거쳐 `secrets/youtube_client.json`으로 → `youtube_auth.py url`/`finish` → `inspect`로 기존 영상 분류·AI 표시 확인해 .env 설정 → `test`로 비공개 시험 → 심사 신청(답변은 Claude가 작성) → 통과 후 `YOUTUBE_AUTO_UPLOAD=1` + 실행기 재시작(사용자 확인 후).
+- 미정: 사용자가 '관련 영상 연결'을 쓰는지(쓰면 자동 업로드 뒤 스튜디오에서 직접 설정).

@@ -1082,3 +1082,167 @@ def test_new_post_gets_recent_titles_and_refresh_keeps_original_title(env):
                                          "checks": []}})
     orch.run_once()
     assert svc.generator.title_args == ([], "원래 제목 그대로")
+
+
+# ── 유튜브 자동 업로드 ──────────────────────────────────────────────
+class FakeYouTube:
+    def __init__(self, fail=None):
+        self.calls, self.fail = [], fail
+
+    def upload(self, video, title, description, hashtags):
+        self.calls.append((Path(video).name, title, description, hashtags))
+        if self.fail:
+            raise self.fail
+        return "VID123"
+
+
+def _publish(env, edit=None, fail_content=False):
+    orch, svc, conn, _ = env
+    job_id = db.create_job(conn, "근로장려금 신청 자격")
+    orch.run_once()
+    req = svc.telegram.requests[0][1]
+    svc.telegram.texts.clear()
+    if edit:
+        pid = db.get_job(conn, job_id)["post_id"]
+        cp = db.get_job(conn, job_id)["checkpoint"]["content"]
+        cp["content"]["shorts"]["scenes"][0]["narration"] = "2026년 기준 1,200원"
+        db.save_checkpoint(conn, job_id, "content", cp)
+        svc.wp.edited = {pid: "<p>직접 고친 본문</p>"}
+    svc.wp.fail_content = fail_content
+    assert orch.handle_decision(decision(job_id, "publish", req.nonce)) == "발행했습니다"
+    return job_id
+
+
+def test_auto_upload_posts_to_youtube_and_sends_only_clip_kit(env):
+    orch, svc, conn, _ = env
+    svc.youtube = FakeYouTube()
+    job_id = _publish(env)
+    assert len(svc.youtube.calls) == 1
+    name, title, desc, tags = svc.youtube.calls[0]
+    assert name == "short.mp4" and title == good_data()["shorts"]["title"] and "#잘체크" in tags
+    clip, link = svc.telegram.texts                        # 클립 설명 먼저, 업로드가 끝나면 링크
+    assert "https://youtube.com/shorts/VID123" in link
+    assert clip.startswith(title) and "클립" in svc.telegram.videos[0][1] and "자동으로 올리는 중" in svc.telegram.videos[0][1]
+    yt = db.get_job(conn, job_id)["checkpoint"]["youtube"]
+    assert yt["state"] == "done" and yt["video_id"] == "VID123"
+    # 같은 작업 안내를 다시 보내도 또 올리지 않음
+    svc.telegram.texts.clear()
+    assert orch.send_upload_kit(job_id, "https://jalcheck.com/x/") and len(svc.youtube.calls) == 1
+    assert "이미 올렸습니다" in svc.telegram.texts[0]
+
+
+def test_auto_upload_queued_for_worker_when_running(env, monkeypatch):
+    import queue
+    from src import orchestrator
+    orch, svc, conn, _ = env
+    svc.youtube = FakeYouTube()
+    q = queue.Queue()
+    monkeypatch.setattr(orchestrator, "_UPLOAD_QUEUE", q)
+    job_id = _publish(env)
+    assert svc.youtube.calls == [] and q.get_nowait() == job_id      # 버튼 처리 중에는 올리지 않음
+    assert db.get_job(conn, job_id)["checkpoint"]["youtube"]["state"] == "queued"
+    assert orch.finish_upload(job_id) == "https://youtube.com/shorts/VID123"
+    assert orch.finish_upload(job_id) is None and len(svc.youtube.calls) == 1   # 두 번 꺼내도 한 번만
+
+
+def test_auto_upload_skipped_when_numbers_differ(env):
+    orch, svc, conn, _ = env
+    svc.youtube = FakeYouTube()
+    job_id = _publish(env, edit=True)
+    assert svc.youtube.calls == []
+    warn, title, desc, clip = svc.telegram.texts
+    assert "확인 필요" in warn and "자동으로 올리지 않았습니다" in svc.telegram.videos[0][1]
+    assert "youtube" not in db.get_job(conn, job_id)["checkpoint"]
+
+
+def test_auto_upload_compares_single_digits(env):
+    orch, svc, conn, _ = env
+    svc.youtube = FakeYouTube()
+    job_id = db.create_job(conn, "근로장려금 신청 자격")
+    orch.run_once()
+    req = svc.telegram.requests[0][1]
+    pid = db.get_job(conn, job_id)["post_id"]
+    cp = db.get_job(conn, job_id)["checkpoint"]["content"]
+    cp["content"]["shorts"]["scenes"][0]["narration"] = "신청 기한은 3개월입니다"
+    db.save_checkpoint(conn, job_id, "content", cp)
+    svc.wp.edited = {pid: "<p>신청 기한은 6개월입니다</p>"}
+    assert orch.handle_decision(decision(job_id, "publish", req.nonce)) == "발행했습니다"
+    assert svc.youtube.calls == []
+
+
+def test_auto_upload_skipped_when_number_check_fails(env):
+    orch, svc, conn, _ = env
+    svc.youtube = FakeYouTube()
+    _publish(env, fail_content=True)
+    assert svc.youtube.calls == [] and "대조하지 못해" in svc.telegram.videos[0][1]
+    assert len(svc.telegram.texts) == 3      # 제목·설명·클립 설명(직접 올리기)
+
+
+def test_auto_upload_failure_falls_back_to_manual_and_never_retries(env):
+    orch, svc, conn, _ = env
+    from src.youtube_upload import YouTubeError
+    svc.youtube = FakeYouTube(fail=YouTubeError("업로드 실패 403: quotaExceeded"))
+    job_id = _publish(env)
+    assert len(svc.youtube.calls) == 1
+    clip, fail, title, desc = svc.telegram.texts
+    assert "quotaExceeded" in fail and "먼저 확인" in fail and title == good_data()["shorts"]["title"]
+    assert db.get_job(conn, job_id)["checkpoint"]["youtube"]["state"] == "failed"
+    svc.youtube.fail = None
+    orch.send_upload_kit(job_id, "https://jalcheck.com/x/")
+    assert len(svc.youtube.calls) == 1 and "끝나지 않았습니다" in svc.telegram.videos[-1][1]
+
+
+def test_auto_upload_not_repeated_after_crash_mid_upload(env):
+    orch, svc, conn, _ = env
+    svc.youtube = FakeYouTube()
+    job_id = db.create_job(conn, "근로장려금 신청 자격")
+    orch.run_once()
+    db.save_checkpoint(conn, job_id, "youtube", {"state": "uploading", "at": 1})
+    req = svc.telegram.requests[0][1]
+    assert orch.handle_decision(decision(job_id, "publish", req.nonce)) == "발행했습니다"
+    assert orch.finish_upload(job_id) is None
+    assert svc.youtube.calls == [] and "끝나지 않았습니다" in svc.telegram.videos[0][1]
+
+
+def test_no_uploader_keeps_manual_kit(env):
+    orch, svc, conn, _ = env
+    assert svc.youtube is None
+    _publish(env)
+    assert len(svc.telegram.texts) == 3 and "유튜브 쇼츠·네이버 클립" in svc.telegram.videos[0][1]
+
+
+def test_finish_upload_rechecks_numbers_before_upload(env, monkeypatch):
+    import queue
+    from src import orchestrator
+    orch, svc, conn, _ = env
+    svc.youtube = FakeYouTube()
+    monkeypatch.setattr(orchestrator, "_UPLOAD_QUEUE", queue.Queue())
+    job_id = _publish(env)
+    pid = db.get_job(conn, job_id)["post_id"]
+    cp = db.get_job(conn, job_id)["checkpoint"]["content"]
+    cp["content"]["shorts"]["scenes"][0]["narration"] = "신청 기한은 3개월입니다"
+    db.save_checkpoint(conn, job_id, "content", cp)
+    svc.wp.edited = {pid: "<p>신청 기한은 6개월입니다</p>"}     # 기다리는 사이 글을 고침
+    svc.telegram.texts.clear()
+    assert orch.finish_upload(job_id) is None and svc.youtube.calls == []
+    assert db.get_job(conn, job_id)["checkpoint"]["youtube"]["state"] == "skipped"
+    assert "올리기 직전 확인" in svc.telegram.texts[0] and len(svc.telegram.texts) == 3
+    assert orch.finish_upload(job_id) is None                    # 다시 꺼내도 안 올림
+
+
+def test_finish_upload_ledger_failure_keeps_queued_and_no_manual_prompt(env, monkeypatch):
+    import queue
+    from src import orchestrator
+    orch, svc, conn, _ = env
+    svc.youtube = FakeYouTube()
+    monkeypatch.setattr(orchestrator, "_UPLOAD_QUEUE", queue.Queue())
+    job_id = _publish(env)
+    svc.telegram.texts.clear()
+    real = db.save_checkpoint
+    monkeypatch.setattr(db, "save_checkpoint", lambda *a, **k: (_ for _ in ()).throw(sqlite3.OperationalError("잠김")))
+    with pytest.raises(sqlite3.OperationalError):
+        orch.finish_upload(job_id)
+    assert svc.youtube.calls == [] and svc.telegram.texts == []   # 직접 올리라는 안내 없음
+    monkeypatch.setattr(db, "save_checkpoint", real)
+    assert db.get_job(conn, job_id)["checkpoint"]["youtube"]["state"] == "queued"
+    assert orch.finish_upload(job_id) == "https://youtube.com/shorts/VID123"

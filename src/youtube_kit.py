@@ -146,12 +146,13 @@ def _same_amount(said: Amount, written: int) -> bool:
     return near and (written // u * u == said.value or round(written / u) * u == said.value)
 
 
-def numbers_missing_from_post(content: MasterContent, post_html: str) -> list[str]:
+def numbers_missing_from_post(content: MasterContent, post_html: str, all_digits: bool = False) -> list[str]:
     """쇼츠 영상(제목·대사)과 유튜브 설명에 쓰는 숫자 중 지금 글 본문에 없는 것을 '어디: 숫자'로 돌려준다.
 
     글을 직접 고친 뒤 쇼츠는 옛 내용 그대로인 경우, 또는 처음부터 쇼츠와 글이 어긋난 경우를 잡기 위한 것.
     억·만·천 단위 금액은 글의 원 단위 금액과 값으로 비교하고(버림·반올림 허용), 나머지 숫자는 표기로 비교한다.
     한 자리 정수(장면 번호·'3개월' 등)는 흔하고 판단에 도움이 안 돼 제외한다. 결과는 '확인 요청'으로만 쓴다.
+    all_digits면 한 자리 정수도 비교한다(사람이 보지 않고 올리는 유튜브 자동 업로드 판단용: 3개월→6개월 같은 수정도 잡음).
     """
     written = amounts(post_text(post_html))
     written_digits = {a.digits for a in written}
@@ -171,7 +172,7 @@ def numbers_missing_from_post(content: MasterContent, post_html: str) -> list[st
             elif "." in a.digits:
                 found = a.digits in written_digits
             else:   # 값으로만 비교: '369,000원'과 글의 '36만 9천 원'은 같고, '36원'과 '36만 원'은 다르다
-                found = len(a.digits) < 2 or a.value in written_values
+                found = (len(a.digits) < 2 and not all_digits) or a.value in written_values
             item = f"{where}: {a.raw}"
             if not found and item not in missing:
                 missing.append(item)

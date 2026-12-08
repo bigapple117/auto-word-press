@@ -1,0 +1,183 @@
+"""잘체크 유튜브 채널에 쇼츠를 올린다(YouTube Data API, 무료 한도 안).
+
+- 로그인 열쇠: secrets/youtube_client.json(구글 클라우드 jalcheck 프로젝트의 OAuth 데스크톱 앱),
+  허락 결과: secrets/youtube_token.json(권한 600). 둘 다 Git 제외(secrets/).
+  처음 허락은 scripts/youtube_auth.py로 한다.
+- 권한은 '업로드'와 '읽기'만 받는다(영상 삭제·수정·댓글 권한 없음 → 열쇠가 새어도 피해를 줄임).
+- 구글 심사 전 프로젝트에서 올린 영상은 비공개로 잠기므로, 심사 통과 뒤 .env YOUTUBE_AUTO_UPLOAD=1로 켠다.
+- 같은 영상이 두 번 올라가지 않게 하는 장부 기록은 orchestrator가 한다(올리기 직전 'uploading' 저장).
+"""
+from __future__ import annotations
+
+import json
+import logging
+import os
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from src.config import ROOT
+
+log = logging.getLogger(__name__)
+
+SCOPES = ["https://www.googleapis.com/auth/youtube.upload",
+          "https://www.googleapis.com/auth/youtube.readonly"]
+CLIENT_FILE = ROOT / "secrets" / "youtube_client.json"
+TOKEN_FILE = ROOT / "secrets" / "youtube_token.json"
+UPLOAD_URL = "https://www.googleapis.com/upload/youtube/v3/videos"
+API_URL = "https://www.googleapis.com/youtube/v3"
+TIMEOUT = (15, 300)      # 연결 15초, 영상 전송 최대 5분(쇼츠는 보통 10MB 안팎)
+MAX_TAGS_CHARS = 450     # 유튜브 태그 합계 한도 500자보다 조금 적게
+
+
+class YouTubeError(Exception):
+    """업로드 실패(사람이 직접 올리도록 안내로 넘어감)."""
+
+
+@dataclass(frozen=True)
+class UploadSettings:
+    category_id: str            # 예: 27(교육). 이미 올린 영상 설정을 보고 정함(scripts/youtube_auth.py inspect)
+    ai_label: bool              # '변경되거나 합성된 콘텐츠' 표시
+    privacy: str = "public"
+
+
+def save_token(creds: Any, path: Path = TOKEN_FILE) -> None:
+    """허락 결과를 권한 600 파일로 저장한다(다른 계정이 못 읽게, 만들 때부터 600)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(creds.to_json())
+    os.replace(tmp, path)
+
+
+def load_credentials(path: Path = TOKEN_FILE) -> Any:
+    """저장된 허락을 읽고, 만료됐으면 새로 받아 저장한다. 허락이 취소됐으면 YouTubeError."""
+    from google.auth.exceptions import RefreshError
+    from google.auth.transport.requests import Request
+    from google.oauth2.credentials import Credentials
+
+    if not path.exists():
+        raise YouTubeError("유튜브 로그인이 아직 안 됨(scripts/youtube_auth.py)")
+    creds = Credentials.from_authorized_user_file(str(path), SCOPES)
+    if not creds.valid:
+        try:
+            creds.refresh(Request())
+        except RefreshError as exc:   # 허락 취소·비밀번호 변경 등 → 다시 로그인 필요
+            raise YouTubeError("유튜브 로그인이 풀림(다시 허락 필요)") from exc
+        save_token(creds, path)
+    return creds
+
+
+def _tags(hashtags: list[str]) -> list[str]:
+    out, total = [], 0
+    for tag in (t.lstrip("#") for t in hashtags):
+        if tag and total + len(tag) + 1 <= MAX_TAGS_CHARS:
+            out.append(tag)
+            total += len(tag) + 1
+    return out
+
+
+def video_body(title: str, description: str, hashtags: list[str], s: UploadSettings) -> dict[str, Any]:
+    # 유튜브는 제목·설명의 꺾쇠(< >)를 거부하므로 비슷한 모양의 전각 문자로 바꾼다
+    clean = lambda t: t.replace("<", "〈").replace(">", "〉")
+    return {
+        "snippet": {
+            "title": clean(title)[:100],
+            "description": clean(description)[:5000],
+            "tags": _tags(hashtags),
+            "categoryId": s.category_id,
+            "defaultLanguage": "ko",
+            "defaultAudioLanguage": "ko",
+        },
+        "status": {
+            "privacyStatus": s.privacy,
+            "selfDeclaredMadeForKids": False,
+            "containsSyntheticMedia": s.ai_label,
+        },
+    }
+
+
+class YouTubeUploader:
+    def __init__(self, settings: UploadSettings, session: Any = None) -> None:
+        self.settings = settings
+        self._session = session          # 테스트에서 바꿔 끼움
+
+    @classmethod
+    def from_settings(cls, settings: Any) -> "YouTubeUploader | None":
+        """자동 업로드가 켜져 있고 설정이 다 있을 때만 만든다(아니면 None → 지금처럼 직접 올리기 안내)."""
+        if not getattr(settings, "youtube_auto_upload", False):
+            return None
+        if not settings.youtube_category_id:
+            log.warning("YOUTUBE_AUTO_UPLOAD=1이지만 YOUTUBE_CATEGORY_ID가 없어 자동 업로드를 끔")
+            return None
+        return cls(UploadSettings(settings.youtube_category_id, settings.youtube_ai_label))
+
+    def session(self) -> Any:
+        if self._session is None:
+            from google.auth.transport.requests import AuthorizedSession
+            return AuthorizedSession(load_credentials())
+        return self._session
+
+    def upload(self, video: Path, title: str, description: str, hashtags: list[str]) -> str:
+        """영상을 올리고 영상 ID를 돌려준다. 실패하면 YouTubeError."""
+        sess = self.session()
+        body = video_body(title, description, hashtags, self.settings)
+        size = video.stat().st_size
+        try:
+            start = sess.post(UPLOAD_URL, params={"uploadType": "resumable", "part": "snippet,status"},
+                              data=json.dumps(body), timeout=TIMEOUT,
+                              headers={"Content-Type": "application/json; charset=UTF-8",
+                                       "X-Upload-Content-Type": "video/mp4",
+                                       "X-Upload-Content-Length": str(size)})
+            if start.status_code != 200 or not start.headers.get("Location"):
+                raise YouTubeError(f"업로드 시작 실패 {start.status_code}: {_reason(start)}")
+            # 쇼츠는 10MB 안팎이라 메모리로 읽는다(로그인 갱신으로 다시 보낼 때도 처음부터 보낼 수 있게)
+            done = sess.put(start.headers["Location"], data=video.read_bytes(), timeout=TIMEOUT,
+                            headers={"Content-Type": "video/mp4"})
+        except YouTubeError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - 네트워크 오류 등
+            raise YouTubeError(f"업로드 중 연결 오류: {exc.__class__.__name__}") from exc
+        if done.status_code not in (200, 201):
+            raise YouTubeError(f"업로드 실패 {done.status_code}: {_reason(done)}")
+        video_id = (done.json() or {}).get("id")
+        if not video_id:
+            raise YouTubeError("업로드 응답에 영상 ID가 없음")
+        return video_id
+
+    def recent_videos(self, limit: int = 10) -> list[dict[str, Any]]:
+        """채널에 최근 올린 영상의 설정(카테고리·AI 표시·공개 상태). 처음 설정을 맞출 때 쓴다."""
+        sess = self.session()
+        ch = sess.get(f"{API_URL}/channels", params={"part": "contentDetails,snippet", "mine": "true"}, timeout=TIMEOUT).json()
+        item = (ch.get("items") or [{}])[0]
+        uploads = item.get("contentDetails", {}).get("relatedPlaylists", {}).get("uploads")
+        if not uploads:
+            raise YouTubeError("채널을 찾지 못함(잘체크 채널 계정으로 로그인했는지 확인)")
+        pl = sess.get(f"{API_URL}/playlistItems", params={"part": "contentDetails", "playlistId": uploads,
+                                                          "maxResults": limit}, timeout=TIMEOUT).json()
+        ids = [i["contentDetails"]["videoId"] for i in pl.get("items", [])]
+        if not ids:
+            return []
+        vids = sess.get(f"{API_URL}/videos", params={"part": "snippet,status", "id": ",".join(ids)}, timeout=TIMEOUT).json()
+        return [{"channel": item.get("snippet", {}).get("title"), "id": v["id"], "title": v["snippet"]["title"],
+                 "categoryId": v["snippet"].get("categoryId"),
+                 "defaultLanguage": v["snippet"].get("defaultLanguage"),
+                 "defaultAudioLanguage": v["snippet"].get("defaultAudioLanguage"),
+                 "privacyStatus": v["status"].get("privacyStatus"),
+                 "madeForKids": v["status"].get("selfDeclaredMadeForKids", v["status"].get("madeForKids")),
+                 "containsSyntheticMedia": v["status"].get("containsSyntheticMedia")}
+                for v in vids.get("items", [])]
+
+
+def shorts_url(video_id: str) -> str:
+    return f"https://youtube.com/shorts/{video_id}"
+
+
+def _reason(resp: Any) -> str:
+    try:
+        err = resp.json().get("error", {})
+        reasons = [e.get("reason") for e in err.get("errors", []) if e.get("reason")]
+        return ", ".join(reasons) or str(err.get("message", ""))[:200]
+    except Exception:  # noqa: BLE001
+        return str(getattr(resp, "text", ""))[:200]

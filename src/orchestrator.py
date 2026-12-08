@@ -21,6 +21,7 @@ import json
 import logging
 import sqlite3
 import threading
+import queue
 import time
 from contextlib import contextmanager
 from pathlib import Path
@@ -36,6 +37,7 @@ from src import api_pause, auto_refresh, credit_gate, daily_guard, freshness, ne
 from src.daily_guard import DailyGuard
 from src.telegram_notifier import CreditAction, Decision, NextAction, RefreshCommand, StaleAction, TelegramError, TopicAction
 from src.wp_client import WPError
+from src.youtube_upload import shorts_url
 from src.youtube_kit import MAX_REPORTED_NUMBERS, build_upload_kit, numbers_missing_from_post
 
 log = logging.getLogger(__name__)
@@ -58,6 +60,11 @@ class _HeldForCheck(Exception):
 
 # 버튼 처리(발행 결과·업로드 안내처럼 메시지를 잇달아 보냄) 중에는 맨 아래 버튼을 끼워 넣지 않는다
 _BOTTOM_LOCK = threading.RLock()
+
+# 유튜브 업로드를 맡는 스레드의 대기열(run_forever가 만든다). None이면 그 자리에서 바로 올린다(시험·수동 실행)
+_UPLOAD_QUEUE: "queue.Queue[int] | None" = None
+UPLOAD_RETRY_SECONDS = 60
+CHECK_STUDIO = "유튜브 스튜디오에서 이미 올라갔는지 먼저 확인하고, 없을 때만 직접 올려 주세요."
 
 
 class Orchestrator:
@@ -647,23 +654,44 @@ class Orchestrator:
             raise
         self.svc.telegram.clear_buttons(old_message)
 
-    def shorts_number_check(self, content: MasterContent, post_id: int | None) -> str:
-        """쇼츠·설명에 쓰는 숫자 중 지금 글 본문에 없는 것. 확인 자체가 실패하면 빈 문자열(알림·발행은 계속)."""
+    def shorts_number_check(self, content: MasterContent, post_id: int | None, strict: bool = False) -> str | None:
+        """쇼츠·설명에 쓰는 숫자 중 지금 글 본문에 없는 것. 확인 자체가 실패하면 빈 문자열(알림·발행은 계속).
+        strict면 확인하지 못했을 때 None(유튜브 자동 업로드는 확인된 영상만 올린다)."""
         if not post_id:
-            return ""
+            return None if strict else ""
         try:
-            missing = numbers_missing_from_post(content, self.svc.wp.get_post_content(post_id))
+            missing = numbers_missing_from_post(content, self.svc.wp.get_post_content(post_id), all_digits=strict)
         except Exception as exc:  # noqa: BLE001 - 보조 확인이라 실패해도 흐름을 막지 않는다
             log.warning("글 %s번 쇼츠 숫자 대조 실패: %s", post_id, exc)
-            return ""
+            return None if strict else ""
         more = len(missing) - MAX_REPORTED_NUMBERS
         return ", ".join(missing[:MAX_REPORTED_NUMBERS]) + (f" 외 {more}개" if more > 0 else "")
 
+    def _upload_plan(self, job: dict[str, Any], mismatch: str | None) -> tuple[str, str]:
+        """유튜브를 어떻게 할지: ("done", 쇼츠 주소) / ("upload", "") / ("manual", 직접 올릴 때 붙일 안내)."""
+        if self.svc.youtube is None:
+            return "manual", ""
+        state = (job.get("checkpoint") or {}).get("youtube") or {}
+        if state.get("state") == "done":
+            return "done", state.get("url", "")
+        if state.get("state") == "queued":   # 이미 올릴 차례를 기다리는 중(안내를 다시 보내는 경우)
+            return "queued", ""
+        if state.get("state") in ("uploading", "failed"):
+            return "manual", f"지난번 유튜브 자동 업로드가 끝나지 않았습니다. {CHECK_STUDIO}"
+        if state.get("state") == "skipped":
+            return "manual", "이 쇼츠는 유튜브에 자동으로 올리지 않았습니다. 확인 뒤 직접 올려 주세요."
+        if mismatch is None:   # 글과 숫자 대조를 못 했으면 틀린 영상일 수 있어 올리지 않음
+            return "manual", "글과 영상의 숫자를 대조하지 못해 유튜브에 자동으로 올리지 않았습니다. 영상을 확인하고 직접 올려 주세요."
+        if mismatch:
+            return "manual", "숫자 확인이 필요해 유튜브에 자동으로 올리지 않았습니다. 확인 뒤 직접 올려 주세요."
+        return "upload", ""
+
     def send_upload_kit(self, job_id: int, post_url: str) -> bool:
-        """쇼츠가 있는 작업이면 유튜브에 올릴 영상·제목·설명을 텔레그램으로 보낸다.
-        끝까지 보냈으면 True(설명 메시지에 다음 글 버튼 포함), 쇼츠가 없거나 실패하면 False.
-        제목과 설명은 따로 보내 휴대폰에서 메시지 하나씩 길게 눌러 복사할 수 있게 한다.
-        실패해도 발행 결과에는 영향이 없다(알림만 남김)."""
+        """쇼츠가 있는 작업이면 업로드 안내를 보낸다. 끝까지 보냈으면 True(마지막 메시지에 다음 글 버튼 포함),
+        쇼츠가 없거나 실패하면 False. 실패해도 발행 결과에는 영향이 없다(알림만 남김).
+        - 유튜브 자동 업로드가 켜져 있고 숫자 대조를 통과하면: 올릴 차례로 기록하고(실제 업로드는 별도 스레드,
+          버튼 수신을 막지 않게) 네이버 클립용 영상·설명만 보낸다. 결과 링크는 업로드가 끝나면 따로 온다.
+        - 아니면: 유튜브 제목·설명·클립 설명을 따로 보내 휴대폰에서 하나씩 길게 눌러 복사하게 한다."""
         tg = self.svc.telegram
         try:
             job = db.get_job(self.conn, job_id) or {}
@@ -673,7 +701,7 @@ class Orchestrator:
             content = MasterContent.model_validate(job["checkpoint"]["content"]["content"])
             kit = build_upload_kit(content, post_url)
             # 승인 전에 글을 직접 고쳤으면 영상은 옛 내용 그대로라, 영상보다 먼저 확인 요청을 보낸다
-            mismatch = self.shorts_number_check(content, job.get("post_id"))
+            mismatch = self.shorts_number_check(content, job.get("post_id"), strict=self.svc.youtube is not None)
             if mismatch:
                 try:   # 확인 요청을 못 보내도 아래 영상·제목·설명은 보낸다
                     tg.send_text(f"[작업 {job_id}] 올리기 전 확인 필요\n"
@@ -682,23 +710,126 @@ class Orchestrator:
                                  "영상에서 이 숫자가 맞는지 확인하고 올려 주세요.")
                 except Exception as exc:  # noqa: BLE001
                     log.warning("작업 %s번 쇼츠 숫자 확인 요청 전송 실패: %s", job_id, exc)
-            tg.send_video(Path(video), f"[작업 {job_id}] 유튜브 쇼츠·네이버 클립 업로드용 영상\n"
-                                       "아래 메시지를 길게 눌러 복사해 붙여 넣으세요: "
-                                       "① 유튜브 제목 ② 유튜브 설명 ③ 네이버 클립 설명(같은 영상을 클립에도 올림)")
-            tg.send_text(kit.title)
-            tg.send_text(kit.description)
+            plan, note = self._upload_plan(job, mismatch)
+            if plan == "upload":
+                try:
+                    db.save_checkpoint(self.conn, job_id, "youtube", {"state": "queued", "post_url": post_url,
+                                                                      "at": int(time.time())})
+                except Exception as exc:  # noqa: BLE001 - 기록 없이 올리면 중복될 수 있어 직접 올리기로
+                    log.warning("작업 %s번 유튜브 업로드 기록 실패: %s", job_id, exc)
+                    plan, note = "manual", "유튜브 자동 업로드를 시작하지 못했습니다. 아래 제목·설명으로 직접 올려 주세요."
+            if plan == "done":
+                tg.send_text(f"[작업 {job_id}] 유튜브 쇼츠는 이미 올렸습니다: {note}")
+            if plan in ("upload", "queued", "done"):
+                tg.send_video(Path(video), f"[작업 {job_id}] 네이버 클립 업로드용 영상"
+                              + ("(유튜브에는 자동으로 올리는 중, 끝나면 링크를 보냅니다)" if plan != "done" else "")
+                              + "\n아래 메시지를 길게 눌러 복사해 클립 설명에 붙여 넣으세요.")
+            else:
+                tg.send_video(Path(video), (f"{note}\n" if note else "")
+                              + f"[작업 {job_id}] 유튜브 쇼츠·네이버 클립 업로드용 영상\n"
+                              "아래 메시지를 길게 눌러 복사해 붙여 넣으세요: "
+                              "① 유튜브 제목 ② 유튜브 설명 ③ 네이버 클립 설명(같은 영상을 클립에도 올림)")
+                tg.send_text(kit.title)
+                tg.send_text(kit.description)
             try:
                 markup = self.next_markup(job_id)
             except Exception as exc:  # noqa: BLE001 - 버튼이 없어도 설명은 보낸다
                 log.warning("다음 글 버튼 만들기 실패: %s", exc)
                 markup = None
             tg.send_text(kit.clip_text, reply_markup=markup)   # 다음 글 버튼은 맨 마지막 메시지에
+            if plan == "upload":
+                if _UPLOAD_QUEUE is None:      # 상시 실행이 아닐 때(시험·수동 실행)는 바로 올린다
+                    try:
+                        self.finish_upload(job_id)
+                    except Exception:  # noqa: BLE001 - 'queued'로 남음(상시 실행이 켜질 때 다시 시도)
+                        log.exception("작업 %s번 유튜브 업로드 오류", job_id)
+                else:
+                    _UPLOAD_QUEUE.put(job_id)
             return True
         except Exception as exc:  # noqa: BLE001 - 발행은 끝났으니 업로드 안내 실패는 알리기만
             log.exception("작업 %s번 유튜브 업로드 안내 실패", job_id)
             self._notify(f"[작업 {job_id}] 유튜브 업로드용 제목·설명을 보내지 못했습니다({exc.__class__.__name__}). "
                          "영상은 승인 요청 메시지에 있습니다.")
             return False      # 안내가 끊겼으면 다음 글 버튼은 따로 보낸다
+
+    def finish_upload(self, job_id: int) -> str | None:
+        """올릴 차례('queued')인 작업의 쇼츠를 유튜브에 올리고 결과를 알린다. 올렸으면 쇼츠 주소.
+        - 올리기 직전 글과 숫자를 다시 대조한다(기다리는 사이 글을 고쳤을 수 있음).
+        - 올리기 직전 'uploading'을 남겨, 도중에 멈춘 작업은 다시 올리지 않고 사람에게 확인을 맡긴다(중복 방지).
+        - 장부 기록이 실패하면 예외를 그대로 올린다(작업은 'queued'로 남고 업로드 스레드가 잠시 뒤 다시 시도).
+          이때 '직접 올려 달라'고 하지 않는다: 직접 올린 뒤 자동 재시도가 또 올리면 중복이 된다."""
+        job = db.get_job(self.conn, job_id) or {}
+        cp = job.get("checkpoint") or {}
+        state = cp.get("youtube") or {}
+        if state.get("state") != "queued":
+            return None
+        post_url = state.get("post_url") or job.get("post_url") or ""
+        tg = self.svc.telegram
+        try:
+            content = MasterContent.model_validate(cp["content"]["content"])
+            kit = build_upload_kit(content, post_url)
+            video = Path(cp["video"]["path"])
+            if not video.exists():
+                raise FileNotFoundError(video.name)
+        except Exception as exc:  # noqa: BLE001 - 다시 해도 안 되는 문제: 자동은 포기하고 직접 올리기로
+            log.exception("작업 %s번 유튜브 업로드 준비 실패", job_id)
+            self._skip_upload(job_id, state, f"유튜브 자동 업로드를 시작하지 못했습니다({exc.__class__.__name__}). "
+                                             "위 영상을 유튜브에 직접 올려 주세요.")
+            return None
+        mismatch = self.shorts_number_check(content, job.get("post_id"), strict=True)
+        if mismatch is None or mismatch:
+            why = (f"글과 숫자가 다릅니다: {mismatch}" if mismatch else "글과 숫자를 대조하지 못했습니다")
+            self._skip_upload(job_id, state, f"올리기 직전 확인에서 {why}. 유튜브에 자동으로 올리지 않았습니다. "
+                                             "영상을 확인하고 직접 올려 주세요.", kit)
+            return None
+        db.save_checkpoint(self.conn, job_id, "youtube", {**state, "state": "uploading", "at": int(time.time())})
+        try:
+            video_id = self.svc.youtube.upload(video, kit.title, kit.description, kit.hashtags)
+        except Exception as exc:  # noqa: BLE001 - 실패하면 직접 올리기 안내로
+            log.warning("작업 %s번 유튜브 자동 업로드 실패: %s", job_id, exc)
+            try:
+                db.save_checkpoint(self.conn, job_id, "youtube", {**state, "state": "failed",
+                                                                  "error": str(exc)[:300], "at": int(time.time())})
+            except Exception:  # noqa: BLE001 - 'uploading'으로 남아도 다시 올리지 않으니 안전
+                log.exception("작업 %s번 유튜브 실패 기록 실패", job_id)
+            try:
+                with _BOTTOM_LOCK:
+                    tg.send_text(f"[작업 {job_id}] 유튜브 자동 업로드 실패({str(exc)[:120]}). {CHECK_STUDIO}\n"
+                                 "영상은 위 클립용 영상과 같습니다. 아래 ① 유튜브 제목 ② 유튜브 설명을 복사해 쓰세요.")
+                    tg.send_text(kit.title)
+                    tg.send_text(kit.description)
+            except Exception:  # noqa: BLE001
+                log.exception("작업 %s번 유튜브 실패 안내 전송 실패", job_id)
+            return None
+        url = shorts_url(video_id)
+        log.info("작업 %s번 유튜브 업로드: %s", job_id, url)
+        try:
+            db.save_checkpoint(self.conn, job_id, "youtube", {"state": "done", "video_id": video_id, "url": url,
+                                                              "at": int(time.time())})
+        except Exception:  # noqa: BLE001 - 'uploading'으로 남으면 다시 올리지 않음
+            log.exception("작업 %s번 유튜브 업로드 결과 기록 실패", job_id)
+        self._notify(f"[작업 {job_id}] 유튜브 쇼츠를 자동으로 올렸습니다: {url}")
+        return url
+
+    def _skip_upload(self, job_id: int, state: dict[str, Any], message: str, kit: Any = None) -> None:
+        """자동 업로드를 포기하고 직접 올리기 안내를 보낸다. 포기 기록('skipped')을 남긴 뒤에만 안내한다
+        (기록 없이 안내하면, 직접 올린 뒤 자동 재시도가 또 올릴 수 있음)."""
+        try:
+            db.save_checkpoint(self.conn, job_id, "youtube", {**state, "state": "skipped", "reason": message[:300],
+                                                              "at": int(time.time())})
+        except Exception:  # noqa: BLE001 - 'queued'로 남아 업로드 스레드가 다시 시도(그때 다시 판단)
+            log.exception("작업 %s번 유튜브 건너뜀 기록 실패", job_id)
+            raise
+        try:
+            with _BOTTOM_LOCK:
+                self.svc.telegram.send_text(f"[작업 {job_id}] {message}"
+                                            + ("\n영상은 위 클립용 영상과 같습니다. 아래 ① 유튜브 제목 ② 유튜브 설명을 복사해 쓰세요."
+                                               if kit else ""))
+                if kit:
+                    self.svc.telegram.send_text(kit.title)
+                    self.svc.telegram.send_text(kit.description)
+        except Exception:  # noqa: BLE001
+            log.exception("작업 %s번 유튜브 직접 올리기 안내 전송 실패", job_id)
 
     def recheck_news_gate(self, job: dict[str, Any]) -> dict[str, Any]:
         """뉴스 주제 글의 판정이 오늘 것이 아니면 다시 확인해 저장한다(아침 자동 발행 직전).
@@ -842,6 +973,30 @@ def run_forever(services: Services, stop: threading.Event | None = None) -> None
                     stop.wait(10)
 
         listener = threading.Thread(target=listen, name="telegram-listener", daemon=True)
+
+        if services.youtube is not None:
+            global _UPLOAD_QUEUE
+            _UPLOAD_QUEUE = queue.Queue()
+
+            def youtube_upload() -> None:
+                """유튜브 업로드 전담(수 초~수 분 걸려도 버튼 수신·자동 발행을 막지 않게). 한 번에 하나씩."""
+                orch = Orchestrator(db.connect(settings.db_path), services)
+                for job in db.list_jobs(orch.conn, status="published", limit=100):   # 재시작 전에 차례를 기다리던 것
+                    if ((job.get("checkpoint") or {}).get("youtube") or {}).get("state") == "queued":
+                        _UPLOAD_QUEUE.put(job["id"])
+                while not stop.is_set():
+                    try:
+                        job_id = _UPLOAD_QUEUE.get(timeout=5)
+                    except queue.Empty:
+                        continue
+                    try:
+                        orch.finish_upload(job_id)
+                    except Exception:  # noqa: BLE001 - 장부 기록 실패 등: 'queued'로 남았으니 잠시 뒤 다시
+                        log.exception("작업 %s번 유튜브 업로드 오류(1분 뒤 다시 시도)", job_id)
+                        if not stop.wait(UPLOAD_RETRY_SECONDS):
+                            _UPLOAD_QUEUE.put(job_id)
+
+            threading.Thread(target=youtube_upload, name="youtube-upload", daemon=True).start()
         listener.start()
         credit = credit_gate.CreditGate(settings.data_dir, settings.credit_gate)
 
