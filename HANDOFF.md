@@ -1389,3 +1389,9 @@
 - 리뷰: Codex gpt-6-astra high 3회(지적 4건 모두 실제 → 수정, 3차 통과). pytest 955 통과.
 - 남은 일(사용자 PC, 퇴근 후·주말): GCP jalcheck 프로젝트에서 YouTube Data API v3 사용 → OAuth 동의 화면 외부·프로덕션 게시(테스트 상태면 7일마다 로그인 만료) → 데스크톱 OAuth 클라이언트 JSON을 그램 거쳐 `secrets/youtube_client.json`으로 → `youtube_auth.py url`/`finish` → `inspect`로 기존 영상 분류·AI 표시 확인해 .env 설정 → `test`로 비공개 시험 → 심사 신청(답변은 Claude가 작성) → 통과 후 `YOUTUBE_AUTO_UPLOAD=1` + 실행기 재시작(사용자 확인 후).
 - 관련 영상 연결: 사용자 안 씀(12-08 확인) → 자동 업로드의 실제 단점 아님.
+
+## 2026-12-08 수동 글: 위험성평가 과태료 (오라클1 risk-kit 홍보)
+- 새 분류 "사업자·고용"(id 282, slug employer) 만들고 메뉴(deploy/wp/parts/header.html) 맨 끝에 추가 → apply_site_pages.py 반영(백업 data/backups/site-pages-20261208-115639).
+- 글 428 발행: https://jalcheck.com/risk-assessment-fine-2028/ (사진 미디어 426·427 = risk-blog1-0/1, Pixabay). 작업 장부에 없는 수동 글이라 daily_guard와 무관.
+- 주의: 분류 설명을 choose_category가 읽으므로 자동 글도 이 분류를 고를 수 있음(산업안전·고용 주제에 한해 의도한 동작).
+- 크몽 심사 승인 뒤 글 끝(jc-closing 아래)에 상품 링크 한 줄 추가 예정. 원고 원본: 오라클1 ~/risk-kit/store/blog-1-jalcheck.html.
