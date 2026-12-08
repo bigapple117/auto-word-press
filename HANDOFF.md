@@ -1395,3 +1395,4 @@
 - 글 428 발행: https://jalcheck.com/risk-assessment-fine-2028/ (사진 미디어 426·427 = risk-blog1-0/1, Pixabay). 작업 장부에 없는 수동 글이라 daily_guard와 무관.
 - 주의: 분류 설명을 choose_category가 읽으므로 자동 글도 이 분류를 고를 수 있음(산업안전·고용 주제에 한해 의도한 동작).
 - 크몽 심사 승인 뒤 글 끝(jc-closing 아래)에 상품 링크 한 줄 추가 예정. 원고 원본: 오라클1 ~/risk-kit/store/blog-1-jalcheck.html.
+- 글 431 발행 https://jalcheck.com/small-workplace-risk-assessment/ , 글 434 2026-12-09 19:00 KST 예약(위험성평가 시리즈, 분류 282, 수동 글이라 daily_guard 무관).
