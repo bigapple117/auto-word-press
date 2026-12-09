@@ -182,6 +182,9 @@ class FakeTG:
             raise RuntimeError("영상 전송 실패 시험")
         self.videos = getattr(self, "videos", []) + [(Path(path).name, caption)]
 
+    def send_document(self, path, caption="", file_ids=None):
+        self.documents = getattr(self, "documents", []) + [(Path(path).name, caption)]
+
     def mark_done(self, message_id, note):
         self.done.append((message_id, note))
 
@@ -1246,3 +1249,112 @@ def test_finish_upload_ledger_failure_keeps_queued_and_no_manual_prompt(env, mon
     monkeypatch.setattr(db, "save_checkpoint", real)
     assert db.get_job(conn, job_id)["checkpoint"]["youtube"]["state"] == "queued"
     assert orch.finish_upload(job_id) == "https://youtube.com/shorts/VID123"
+
+
+# ── 네이버 클립 자동 업로드 ──────────────────────────────────────────
+class FakeClip:
+    def __init__(self, fail=None, mode="semi"):
+        from src.clip_upload import ClipSettings
+        self.calls, self.fail, self.settings = [], fail, ClipSettings(mode=mode)
+
+    def upload(self, video, description, shot):
+        from src.clip_upload import ClipResult
+        self.calls.append((Path(video).name, description))
+        if self.fail:
+            raise self.fail
+        shot.write_bytes(b"png")
+        return ClipResult("drafted" if self.settings.mode == "semi" else "done", "https://clipcreators.naver.com/web/draft/1", shot)
+
+
+def test_clip_queued_on_publish_and_drafted_by_worker(env):
+    orch, svc, conn, _ = env
+    svc.clip = FakeClip()
+    job_id = _publish(env)
+    assert svc.clip.calls == []                                  # 발행 때는 기록만(간격에 맞춰 스레드가 올림)
+    assert db.get_job(conn, job_id)["checkpoint"]["clip"]["state"] == "queued"
+    assert "지금 직접 올리지 마세요" in svc.telegram.videos[0][1]
+    assert orch.finish_clip(job_id) == "drafted"
+    name, desc = svc.clip.calls[0]
+    assert name == "short.mp4" and desc.startswith(good_data()["shorts"]["title"])
+    clip = db.get_job(conn, job_id)["checkpoint"]["clip"]
+    assert clip["state"] == "drafted" and clip["started_at"] and clip["draft_url"].endswith("/draft/1")
+    assert "[등록]" in svc.telegram.documents[0][1]
+    assert orch.finish_clip(job_id) is None and len(svc.clip.calls) == 1     # 두 번 꺼내도 한 번만
+    orch.send_upload_kit(job_id, "https://jalcheck.com/x/")                    # 안내를 다시 보내도 다시 기록 안 함
+    assert db.get_job(conn, job_id)["checkpoint"]["clip"]["state"] == "drafted"
+
+
+def test_clip_not_queued_when_numbers_differ(env):
+    orch, svc, conn, _ = env
+    svc.clip = FakeClip()
+    job_id = _publish(env, edit=True)
+    assert "clip" not in db.get_job(conn, job_id)["checkpoint"]
+    assert "네이버 클립에는 자동으로 올리지 않습니다" in svc.telegram.videos[0][1]
+
+
+def test_clip_failure_never_retries(env):
+    orch, svc, conn, _ = env
+    from src.clip_upload import ClipError
+    svc.clip = FakeClip(fail=ClipError("초안 화면으로 넘어가지 않았습니다"))
+    job_id = _publish(env)
+    svc.telegram.texts.clear()
+    assert orch.finish_clip(job_id) == "failed"
+    assert "먼저 확인" in svc.telegram.texts[0] and "넘어가지 않았습니다" in svc.telegram.texts[0]
+    svc.clip.fail = None
+    assert orch.finish_clip(job_id) is None and len(svc.clip.calls) == 1
+    assert orch.next_clip_job() is None
+
+
+def test_clip_login_required_asks_remote_login(env):
+    orch, svc, conn, _ = env
+    from src.clip_upload import ClipLoginRequired
+    svc.clip = FakeClip(fail=ClipLoginRequired("로그인 풀림"))
+    job_id = _publish(env)
+    svc.telegram.texts.clear()
+    assert orch.finish_clip(job_id) == "failed"
+    assert "원격 화면에서 로그인 필요" in svc.telegram.texts[0]
+
+
+def test_clip_rechecks_numbers_before_upload(env):
+    orch, svc, conn, _ = env
+    svc.clip = FakeClip()
+    job_id = _publish(env)
+    svc.wp.edited = {db.get_job(conn, job_id)["post_id"]: "<p>직접 고친 본문</p>"}
+    assert orch.finish_clip(job_id) == "skipped" and svc.clip.calls == []
+
+
+def test_clip_crash_mid_upload_not_repeated(env):
+    orch, svc, conn, _ = env
+    svc.clip = FakeClip()
+    job_id = _publish(env)
+    db.save_checkpoint(conn, job_id, "clip", {"state": "uploading", "started_at": 1, "at": 1})
+    assert orch.finish_clip(job_id) is None and svc.clip.calls == []
+
+
+def test_pick_next_clip_spacing_and_daily_cap():
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    from src.clip_upload import pick_next
+    kst = ZoneInfo("Asia/Seoul")
+    t = lambda h, m=0: datetime(2026, 12, 9, h, m, tzinfo=kst).timestamp()
+    gap = 4 * 3600
+    q = {1: {"state": "queued", "at": t(8)}, 2: {"state": "queued", "at": t(7)}}
+    assert pick_next(q, t(6), 2, gap) is None                    # 새벽엔 안 올림
+    assert pick_next(q, t(10), 2, gap) == 2                       # 가장 오래 기다린 것부터
+    one = {**q, 3: {"state": "drafted", "started_at": t(9)}}
+    assert pick_next(one, t(12), 2, gap) is None                  # 4시간 간격
+    assert pick_next(one, t(13, 1), 2, gap) == 2
+    two = {**one, 4: {"state": "failed", "started_at": t(13, 30)}}
+    assert pick_next(two, t(21), 2, gap) is None                  # 하루 2편(실패도 셈)
+    yesterday = {**q, 3: {"state": "done", "started_at": t(9) - 86400}, 4: {"state": "done", "started_at": t(15) - 86400}}
+    assert pick_next(yesterday, t(9, 30), 2, gap) == 2
+
+
+def test_clip_helpers():
+    from src.clip_upload import is_login_page, parse_category
+    assert parse_category("경제 / 재테크") == ("경제", "재테크")
+    with pytest.raises(ValueError):
+        parse_category("경제")
+    assert is_login_page("https://nid.naver.com/nidlogin.login")
+    assert is_login_page("https://clipcreators.naver.com/web/upload", "자동입력 방지문자를 입력해 주세요")
+    assert not is_login_page("https://clipcreators.naver.com/web/upload", "동영상 업로드")

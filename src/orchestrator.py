@@ -37,6 +37,7 @@ from src import api_pause, auto_refresh, credit_gate, daily_guard, freshness, ne
 from src.daily_guard import DailyGuard
 from src.telegram_notifier import CreditAction, Decision, NextAction, RefreshCommand, StaleAction, TelegramError, TopicAction
 from src.wp_client import WPError
+from src.clip_upload import ClipLoginRequired, pick_next as pick_next_clip
 from src.youtube_upload import shorts_url
 from src.youtube_kit import MAX_REPORTED_NUMBERS, build_upload_kit, numbers_missing_from_post
 
@@ -64,6 +65,8 @@ _BOTTOM_LOCK = threading.RLock()
 # 유튜브 업로드를 맡는 스레드의 대기열(run_forever가 만든다). None이면 그 자리에서 바로 올린다(시험·수동 실행)
 _UPLOAD_QUEUE: "queue.Queue[int] | None" = None
 UPLOAD_RETRY_SECONDS = 60
+CLIP_CHECK_SECONDS = 60                    # 네이버 클립 올릴 차례 확인 주기
+CHECK_CLIP = "클립 크리에이터스 > 콘텐츠에서 초안·클립이 이미 생겼는지 먼저 확인하고, 없을 때만 직접 올려 주세요."
 CHECK_STUDIO = "유튜브 스튜디오에서 이미 올라갔는지 먼저 확인하고, 없을 때만 직접 올려 주세요."
 
 
@@ -701,7 +704,8 @@ class Orchestrator:
             content = MasterContent.model_validate(job["checkpoint"]["content"]["content"])
             kit = build_upload_kit(content, post_url)
             # 승인 전에 글을 직접 고쳤으면 영상은 옛 내용 그대로라, 영상보다 먼저 확인 요청을 보낸다
-            mismatch = self.shorts_number_check(content, job.get("post_id"), strict=self.svc.youtube is not None)
+            auto = self.svc.youtube is not None or getattr(self.svc, "clip", None) is not None
+            mismatch = self.shorts_number_check(content, job.get("post_id"), strict=auto)
             if mismatch:
                 try:   # 확인 요청을 못 보내도 아래 영상·제목·설명은 보낸다
                     tg.send_text(f"[작업 {job_id}] 올리기 전 확인 필요\n"
@@ -718,17 +722,20 @@ class Orchestrator:
                 except Exception as exc:  # noqa: BLE001 - 기록 없이 올리면 중복될 수 있어 직접 올리기로
                     log.warning("작업 %s번 유튜브 업로드 기록 실패: %s", job_id, exc)
                     plan, note = "manual", "유튜브 자동 업로드를 시작하지 못했습니다. 아래 제목·설명으로 직접 올려 주세요."
+            clip_note = self._queue_clip(job_id, job, mismatch, post_url)
             if plan == "done":
                 tg.send_text(f"[작업 {job_id}] 유튜브 쇼츠는 이미 올렸습니다: {note}")
             if plan in ("upload", "queued", "done"):
                 tg.send_video(Path(video), f"[작업 {job_id}] 네이버 클립 업로드용 영상"
                               + ("(유튜브에는 자동으로 올리는 중, 끝나면 링크를 보냅니다)" if plan != "done" else "")
-                              + "\n아래 메시지를 길게 눌러 복사해 클립 설명에 붙여 넣으세요.")
+                              + "\n아래 메시지를 길게 눌러 복사해 클립 설명에 붙여 넣으세요."
+                              + (f"\n{clip_note}" if clip_note else ""))
             else:
                 tg.send_video(Path(video), (f"{note}\n" if note else "")
                               + f"[작업 {job_id}] 유튜브 쇼츠·네이버 클립 업로드용 영상\n"
                               "아래 메시지를 길게 눌러 복사해 붙여 넣으세요: "
-                              "① 유튜브 제목 ② 유튜브 설명 ③ 네이버 클립 설명(같은 영상을 클립에도 올림)")
+                              "① 유튜브 제목 ② 유튜브 설명 ③ 네이버 클립 설명(같은 영상을 클립에도 올림)"
+                              + (f"\n{clip_note}" if clip_note else ""))
                 tg.send_text(kit.title)
                 tg.send_text(kit.description)
             try:
@@ -810,6 +817,111 @@ class Orchestrator:
             log.exception("작업 %s번 유튜브 업로드 결과 기록 실패", job_id)
         self._notify(f"[작업 {job_id}] 유튜브 쇼츠를 자동으로 올렸습니다: {url}")
         return url
+
+    # ---------- 네이버 클립 ----------
+    def _queue_clip(self, job_id: int, job: dict[str, Any], mismatch: str | None, post_url: str) -> str:
+        """클립 자동 업로드가 켜져 있고 숫자 대조를 통과했으면 올릴 차례로 기록한다. 영상 설명에 붙일 한 줄을 돌려준다.
+        이미 기록이 있으면(안내를 다시 보내는 경우) 새로 기록하지 않는다(중복 업로드 방지)."""
+        if getattr(self.svc, "clip", None) is None:
+            return ""
+        state = ((job.get("checkpoint") or {}).get("clip") or {}).get("state")
+        if state:
+            return "" if state in ("queued", "drafted", "done") else "네이버 클립은 자동으로 올리지 않습니다. 직접 올려 주세요."
+        if mismatch is None or mismatch:
+            return "숫자 확인이 필요해 네이버 클립에는 자동으로 올리지 않습니다. 확인 뒤 직접 올려 주세요."
+        try:
+            db.save_checkpoint(self.conn, job_id, "clip", {"state": "queued", "post_url": post_url, "at": int(time.time())})
+        except Exception as exc:  # noqa: BLE001 - 기록 없이 올리면 중복될 수 있어 직접 올리기로
+            log.warning("작업 %s번 클립 업로드 기록 실패: %s", job_id, exc)
+            return "네이버 클립 자동 업로드를 시작하지 못했습니다. 직접 올려 주세요."
+        log.info("작업 %s번 네이버 클립 올릴 차례로 기록", job_id)
+        return ("네이버 클립은 정해진 간격에 맞춰 자동으로 초안을 만들어 알려 드립니다(지금 직접 올리지 마세요)."
+                if self.svc.clip.settings.mode != "full" else
+                "네이버 클립은 정해진 간격에 맞춰 자동으로 올리고 알려 드립니다(지금 직접 올리지 마세요).")
+
+    def next_clip_job(self, now: float | None = None) -> int | None:
+        s = self.svc.settings
+        states = {j["id"]: (j.get("checkpoint") or {}).get("clip") or {}
+                  for j in db.list_jobs(self.conn, status="published", limit=300)}
+        return pick_next_clip({k: v for k, v in states.items() if v}, now or time.time(),
+                              s.clip_daily_max, s.clip_min_gap_hours * 3600)
+
+    def finish_clip(self, job_id: int) -> str | None:
+        """올릴 차례('queued')인 작업의 쇼츠를 네이버 클립에 올리고 결과를 알린다. 결과 상태를 돌려준다.
+        - 올리기 직전 글과 숫자를 다시 대조한다.
+        - 시작 전에 'uploading'을 남기고, 어떤 실패든 자동 재시도하지 않는다(초안이 생겼을 수 있어 중복 방지).
+        - 장부 기록이 실패하면 예외를 그대로 올린다('queued'로 남고 잠시 뒤 다시 판단)."""
+        job = db.get_job(self.conn, job_id) or {}
+        cp = job.get("checkpoint") or {}
+        state = cp.get("clip") or {}
+        if state.get("state") != "queued":
+            return None
+        post_url = state.get("post_url") or job.get("post_url") or ""
+        try:
+            content = MasterContent.model_validate(cp["content"]["content"])
+            kit = build_upload_kit(content, post_url)
+            video = Path(cp["video"]["path"])
+            if not video.exists():
+                raise FileNotFoundError(video.name)
+        except Exception as exc:  # noqa: BLE001
+            log.exception("작업 %s번 클립 업로드 준비 실패", job_id)
+            return self._end_clip(job_id, state, "skipped", f"네이버 클립 자동 업로드를 시작하지 못했습니다"
+                                  f"({exc.__class__.__name__}). 직접 올려 주세요.")
+        mismatch = self.shorts_number_check(content, job.get("post_id"), strict=True)
+        if mismatch is None or mismatch:
+            why = (f"글과 숫자가 다릅니다: {mismatch}" if mismatch else "글과 숫자를 대조하지 못했습니다")
+            return self._end_clip(job_id, state, "skipped", f"올리기 직전 확인에서 {why}. 네이버 클립에 자동으로 올리지 "
+                                  "않았습니다. 영상을 확인하고 직접 올려 주세요.")
+        started = int(time.time())
+        db.save_checkpoint(self.conn, job_id, "clip", {**state, "state": "uploading", "started_at": started, "at": started})
+        state = {**state, "started_at": started}
+        shot = job_dir(self.svc.settings, job_id) / "clip_form.png"
+        try:
+            result = self.svc.clip.upload(video, kit.clip_text, shot)
+        except ClipLoginRequired as exc:
+            log.warning("작업 %s번 클립: 로그인 필요(%s)", job_id, exc)
+            return self._end_clip(job_id, state, "failed",
+                                  "네이버 클립 자동 업로드를 멈췄습니다: 원격 화면에서 로그인 필요. 에이서 원격 화면에서 "
+                                  "클립용 크롬(chrome-clip)으로 네이버에 다시 로그인해 주세요. 이 쇼츠는 직접 올려 주세요"
+                                  "(영상·클립 설명은 업로드 안내 메시지에 있습니다).")
+        except Exception as exc:  # noqa: BLE001 - 어떤 실패든 다시 올리지 않고 사람에게
+            log.warning("작업 %s번 클립 자동 업로드 실패: %s", job_id, exc)
+            return self._end_clip(job_id, state, "failed", f"네이버 클립 자동 업로드 실패({str(exc)[:300]}). {CHECK_CLIP}\n"
+                                  "영상·클립 설명은 업로드 안내 메시지에 있습니다.")
+        new = {**state, "state": result.state, "draft_url": result.draft_url, "at": int(time.time())}
+        try:
+            db.save_checkpoint(self.conn, job_id, "clip", new)
+        except Exception:  # noqa: BLE001 - 'uploading'으로 남으면 다시 올리지 않음
+            log.exception("작업 %s번 클립 결과 기록 실패", job_id)
+        if result.state == "drafted":
+            text = (f"[작업 {job_id}] 네이버 클립 초안을 만들었습니다(설명·카테고리·AI 활용 표시까지 채워 임시저장).\n"
+                    f"화면을 확인하고 클립 크리에이터스 > 콘텐츠에서 초안을 열어 [등록]을 눌러 주세요: {result.draft_url}")
+        else:
+            text = f"[작업 {job_id}] 네이버 클립을 자동으로 올렸습니다. 클립 크리에이터스 > 콘텐츠에서 확인할 수 있습니다."
+        log.info("작업 %s번 네이버 클립: %s", job_id, result.state)
+        try:
+            with _BOTTOM_LOCK:
+                if result.screenshot and result.screenshot.exists():
+                    self.svc.telegram.send_document(result.screenshot, text)
+                else:
+                    self.svc.telegram.send_text(text)
+        except Exception:  # noqa: BLE001
+            log.exception("작업 %s번 클립 결과 알림 실패", job_id)
+        return result.state
+
+    def _end_clip(self, job_id: int, state: dict[str, Any], end: str, message: str) -> str:
+        """자동 업로드를 끝낸 기록(skipped/failed)을 남긴 뒤 안내한다. 기록 실패는 그대로 올린다
+        ('queued'면 잠시 뒤 다시 판단, 'uploading'이면 다시 올리지 않음)."""
+        try:
+            db.save_checkpoint(self.conn, job_id, "clip", {**state, "state": end, "reason": message[:300],
+                                                           "at": int(time.time())})
+        except Exception:  # noqa: BLE001
+            log.exception("작업 %s번 클립 기록 실패", job_id)
+            if state.get("started_at"):
+                self._notify(f"[작업 {job_id}] {message}")
+            raise
+        self._notify(f"[작업 {job_id}] {message}")
+        return end
 
     def _skip_upload(self, job_id: int, state: dict[str, Any], message: str, kit: Any = None) -> None:
         """자동 업로드를 포기하고 직접 올리기 안내를 보낸다. 포기 기록('skipped')을 남긴 뒤에만 안내한다
@@ -997,6 +1109,21 @@ def run_forever(services: Services, stop: threading.Event | None = None) -> None
                             _UPLOAD_QUEUE.put(job_id)
 
             threading.Thread(target=youtube_upload, name="youtube-upload", daemon=True).start()
+
+        if services.clip is not None:
+            def clip_upload() -> None:
+                """네이버 클립 업로드 전담. 장부의 'queued'를 하루 횟수·간격·시간대에 맞춰 하나씩 처리(clip_upload.pick_next)."""
+                orch = Orchestrator(db.connect(settings.db_path), services)
+                while not stop.is_set():
+                    try:
+                        job_id = orch.next_clip_job()
+                        if job_id is not None:
+                            orch.finish_clip(job_id)
+                    except Exception:  # noqa: BLE001 - 장부 기록 실패 등: 다음 확인 때 다시 판단
+                        log.exception("네이버 클립 업로드 스레드 오류")
+                    stop.wait(CLIP_CHECK_SECONDS)
+
+            threading.Thread(target=clip_upload, name="clip-upload", daemon=True).start()
         listener.start()
         credit = credit_gate.CreditGate(settings.data_dir, settings.credit_gate)
 

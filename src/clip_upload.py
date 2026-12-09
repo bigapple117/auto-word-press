@@ -1,0 +1,307 @@
+"""네이버 클립(clipcreators.naver.com)에 쇼츠를 올린다. 공식 API가 없어 에이서의 실제 크롬을 원격으로 움직인다.
+
+연결 구조(오라클2 → 오라클1 → 에이서):
+- 에이서: 사용자 서비스 chrome-clip(크롬, 프로필 ~/.config/chrome-clip, 네이버 로그인 유지,
+  원격 조종 포트 127.0.0.1:9223). 필요할 때만 켜고 끝나면 끈다(메모리 약 0.5GB 절약).
+- 오라클2: socat이 127.0.0.1:19223을 열고, 접속마다 `ssh oracle-projects ssh -W 127.0.0.1:9223 acer`로 잇는다.
+  오라클2 열쇠는 에이서에 없고 오라클1 열쇠를 쓴다.
+- Playwright connect_over_cdp로 붙는다. 파일 선택(set_input_files)도 원격으로 전송된다.
+
+안전 원칙(사용자 결정 2026-12-09, 주 계정이라 계정 제한 위험을 줄임):
+- 하루 최대 CLIP_DAILY_MAX편, CLIP_MIN_GAP_HOURS시간 간격(orchestrator가 지킴).
+- 로그아웃·자동입력 방지 화면이면 멈추고 '원격 화면에서 로그인 필요' 알림(ClipLoginRequired).
+- 실패하면 자동 재시도 없이 직접 올리기 안내(중복 방지, 장부는 orchestrator).
+- CLIP_MODE=semi(기본): 설명·카테고리·AI 표시까지 채운 초안만 만들고 [등록] 직전에 멈춰 화면을 보낸다.
+  full: [등록]까지 누른다. 처음 몇 편을 semi로 확인한 뒤에만 full로 바꾼다.
+"""
+from __future__ import annotations
+
+import json
+import logging
+import shlex
+import socket
+import subprocess
+import time
+import urllib.request
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+log = logging.getLogger(__name__)
+
+BASE = "https://clipcreators.naver.com"
+UPLOAD_URL = BASE + "/web/upload"
+MAX_DESCRIPTION = 3000            # 클립 설명 글자 수 한도
+CHROME_WAIT = 60                  # 크롬이 켜져 조종 포트가 열릴 때까지
+DRAFT_WAIT = 180                  # 파일 전송 뒤 초안 주소로 바뀔 때까지(쇼츠 10~30MB, 두 번 거치는 ssh)
+READY_WAIT = 600                  # 인코딩이 끝나 [등록]을 누를 수 있을 때까지
+SUBMIT_WAIT = 90                  # [등록] 뒤 초안 화면을 벗어날 때까지
+
+
+class ClipError(Exception):
+    """업로드 실패(직접 올리기 안내로 넘어감)."""
+
+
+class ClipLoginRequired(ClipError):
+    """로그아웃·자동입력 방지 화면: 사람이 원격 화면에서 로그인해야 함."""
+
+
+@dataclass(frozen=True)
+class ClipSettings:
+    mode: str = "semi"                      # semi: 등록 직전에 멈춤, full: 등록까지
+    category: tuple[str, str] = ("경제", "경제")
+    ai_label: bool = True                   # 'AI 활용 설정' 켬(사용자 규칙 11-22)
+    local_port: int = 19223
+    remote_port: int = 9223
+    jump_host: str = "oracle-projects"      # 오라클1
+    target_host: str = "acer"               # 오라클1의 ssh 설정 이름
+    service: str = "chrome-clip"
+
+
+@dataclass
+class ClipResult:
+    state: str                    # drafted(semi: 초안만) 또는 done(full: 등록함)
+    draft_url: str
+    screenshot: Path | None
+
+
+def parse_category(text: str) -> tuple[str, str]:
+    parts = [p.strip() for p in (text or "").split("/") if p.strip()]
+    if len(parts) != 2:
+        raise ValueError(f"CLIP_CATEGORY는 '1차/2차' 형식이어야 합니다: {text!r}")
+    return parts[0], parts[1]
+
+
+def is_login_page(url: str, body_text: str = "") -> bool:
+    """네이버 로그인·자동입력 방지(캡차) 화면인지."""
+    u = (url or "").lower()
+    if "nid.naver.com" in u or "captcha" in u:
+        return True
+    t = body_text or ""
+    return any(w in t for w in ("자동입력 방지", "자동 입력 방지", "보안문자", "새로운 환경에서 로그인"))
+
+
+class ClipUploader:
+    def __init__(self, settings: ClipSettings) -> None:
+        self.settings = settings
+
+    @classmethod
+    def from_settings(cls, settings: Any) -> "ClipUploader | None":
+        """CLIP_AUTO_UPLOAD가 켜져 있을 때만 만든다(아니면 None → 지금처럼 직접 올리기 안내)."""
+        if not getattr(settings, "clip_auto_upload", False):
+            return None
+        try:
+            category = parse_category(settings.clip_category)
+        except ValueError as exc:
+            log.warning("네이버 클립 자동 업로드를 끔: %s", exc)
+            return None
+        mode = settings.clip_mode if settings.clip_mode in ("semi", "full") else "semi"
+        return cls(ClipSettings(mode=mode, category=category))
+
+    # ----- 연결 -----
+    def _ssh(self, command: str, timeout: int = 40) -> subprocess.CompletedProcess:
+        s = self.settings
+        return subprocess.run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", s.jump_host,
+                               f"ssh -o BatchMode=yes -o ConnectTimeout=15 {shlex.quote(s.target_host)} "
+                               + shlex.quote(command)],
+                              capture_output=True, text=True, timeout=timeout)
+
+    def start_chrome(self) -> None:
+        r = self._ssh(f"systemctl --user start {self.settings.service}")
+        if r.returncode != 0:
+            raise ClipError(f"에이서 크롬을 켜지 못했습니다: {(r.stderr or r.stdout).strip()[:200]}")
+
+    def stop_chrome(self) -> None:
+        try:
+            self._ssh(f"systemctl --user stop {self.settings.service}")
+        except Exception as exc:  # noqa: BLE001 - 끄지 못해도 업로드 결과와는 무관
+            log.warning("에이서 클립 크롬 끄기 실패: %s", exc)
+
+    def _port_free(self) -> bool:
+        with socket.socket() as sock:
+            return sock.connect_ex(("127.0.0.1", self.settings.local_port)) != 0
+
+    def open_tunnel(self) -> subprocess.Popen:
+        s = self.settings
+        if not self._port_free():
+            raise ClipError(f"오라클2 {s.local_port} 포트가 이미 쓰이고 있습니다(이전 연결이 남았을 수 있음).")
+        hop = f"ssh -o BatchMode=yes {s.jump_host} ssh -W 127.0.0.1\\:{s.remote_port} {s.target_host}"
+        proc = subprocess.Popen(["socat", f"TCP-LISTEN:{s.local_port},bind=127.0.0.1,reuseaddr,fork",
+                                 f"EXEC:{hop}"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        time.sleep(1)
+        if proc.poll() is not None:
+            raise ClipError("에이서로 가는 연결(socat)을 열지 못했습니다.")
+        return proc
+
+    def wait_cdp(self) -> None:
+        url = f"http://127.0.0.1:{self.settings.local_port}/json/version"
+        deadline = time.time() + CHROME_WAIT
+        last = ""
+        while time.time() < deadline:
+            try:
+                with urllib.request.urlopen(url, timeout=10) as resp:
+                    json.loads(resp.read())
+                    return
+            except Exception as exc:  # noqa: BLE001 - 크롬이 아직 뜨는 중
+                last = str(exc)
+                time.sleep(3)
+        raise ClipError(f"에이서 크롬 조종 포트에 붙지 못했습니다({last[:120]}).")
+
+    # ----- 올리기 -----
+    def upload(self, video: Path, description: str, shot_path: Path) -> ClipResult:
+        """영상을 올리고 설명·카테고리·AI 표시를 채운다. semi면 등록 직전, full이면 등록까지.
+        초안 주소가 생긴 뒤 실패하면 ClipError 메시지에 초안 주소를 담는다(사람이 이어서 처리)."""
+        if not video.exists():
+            raise ClipError(f"영상 파일이 없습니다: {video.name}")
+        self.start_chrome()
+        tunnel = self.open_tunnel()
+        try:
+            self.wait_cdp()
+            from playwright.sync_api import sync_playwright
+            with sync_playwright() as pw:
+                browser = pw.chromium.connect_over_cdp(f"http://127.0.0.1:{self.settings.local_port}", timeout=60_000)
+                ctx = browser.contexts[0] if browser.contexts else browser.new_context()
+                page = ctx.new_page()
+                try:
+                    return self._fill(page, video, description[:MAX_DESCRIPTION], shot_path)
+                finally:
+                    try:
+                        page.close()
+                    except Exception:  # noqa: BLE001
+                        pass
+        finally:
+            tunnel.terminate()
+            try:
+                tunnel.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                tunnel.kill()
+            self.stop_chrome()
+
+    def _check_login(self, page: Any) -> None:
+        try:
+            body = page.locator("body").inner_text(timeout=5000)
+        except Exception:  # noqa: BLE001
+            body = ""
+        if is_login_page(page.url, body):
+            raise ClipLoginRequired("네이버 로그인이 풀렸거나 자동입력 방지 화면이 떴습니다.")
+
+    def _fill(self, page: Any, video: Path, description: str, shot_path: Path) -> ClipResult:
+        page.goto(UPLOAD_URL, wait_until="domcontentloaded", timeout=60_000)
+        page.wait_for_timeout(3000)
+        self._check_login(page)
+        if "/web/upload" not in page.url:
+            raise ClipError(f"업로드 화면이 열리지 않았습니다({page.url[:80]}).")
+        page.locator("input[type=file]").first.set_input_files(str(video), timeout=DRAFT_WAIT * 1000)
+        try:
+            page.wait_for_url("**/web/draft/**", timeout=DRAFT_WAIT * 1000)
+        except Exception as exc:  # noqa: BLE001
+            self._check_login(page)
+            raise ClipError("영상을 보냈지만 초안 화면으로 넘어가지 않았습니다. 클립 크리에이터스 초안 목록을 확인해 주세요.") from exc
+        draft = page.url
+        try:
+            self._fill_form(page, description)
+            submit = page.locator("button[type=submit][class*=ClipDetailForm_submitBtn]").first
+            deadline = time.time() + READY_WAIT
+            while not submit.is_enabled():
+                if time.time() > deadline:
+                    raise ClipError("영상 처리(인코딩)가 10분 안에 끝나지 않았습니다.")
+                page.wait_for_timeout(5000)
+            page.wait_for_timeout(2000)
+            self._verify_form(page, description)
+            if self.settings.mode != "full":
+                # 화면에 채운 값은 [임시저장]을 눌러야 초안에 남는다(누르지 않으면 설명·카테고리가 빈 초안, 12-09 확인)
+                page.locator("button[class*=ClipDetailForm_saveDraftBtn]").first.click()
+                try:
+                    page.get_by_text("임시 저장 되었습니다").first.wait_for(state="visible", timeout=20_000)
+                except Exception as exc:  # noqa: BLE001
+                    raise ClipError("[임시저장]을 눌렀지만 저장됐다는 표시가 없었습니다.") from exc
+                page.screenshot(path=str(shot_path), full_page=True)
+                return ClipResult("drafted", draft, shot_path)
+            page.screenshot(path=str(shot_path), full_page=True)
+            submit.click()
+            try:
+                page.wait_for_url(lambda u: "/web/draft/" not in u, timeout=SUBMIT_WAIT * 1000)
+            except Exception as exc:  # noqa: BLE001
+                page.screenshot(path=str(shot_path), full_page=True)
+                raise ClipError("[등록]을 눌렀지만 등록이 끝났는지 확인하지 못했습니다.") from exc
+            return ClipResult("done", draft, shot_path)
+        except ClipError as exc:
+            raise ClipError(f"{exc} 초안: {draft}") from exc
+        except Exception as exc:  # noqa: BLE001
+            raise ClipError(f"클립 입력 중 오류({exc.__class__.__name__}: {str(exc)[:120]}). 초안: {draft}") from exc
+
+    def _fill_form(self, page: Any, description: str) -> None:
+        box = page.locator("textarea[class*=ClipDetailForm_textarea]").first
+        box.wait_for(state="visible", timeout=60_000)
+        box.fill(description)
+        first, second = self.settings.category
+        drops = page.locator("button[class*=ClipDetailForm_dropdown]")
+        for i, name in ((0, first), (1, second)):
+            self._choose(page, drops.nth(i), name)
+        if self.settings.ai_label:
+            switch = page.locator('button[role=switch][aria-label="AI 활용 설정"]').first
+            if switch.get_attribute("aria-checked") != "true":
+                switch.click()
+                page.wait_for_timeout(500)
+
+    def _choose(self, page: Any, drop: Any, name: str) -> None:
+        """드롭다운을 열고, 화면에 보이는 항목 중 글자가 정확히 name인 것을 누른다.
+        항목이 고정 머리글·다른 목록에 가려 일반 클릭이 막힐 때가 있어(12-09 확인) 요소에 직접 클릭을 보낸다."""
+        for _ in range(3):
+            if drop.inner_text().strip() == name:
+                return
+            drop.scroll_into_view_if_needed()
+            drop.click()
+            page.wait_for_timeout(800)
+            picked = page.evaluate(
+                """name => {
+                    const opts = [...document.querySelectorAll('button[class*=ClipDetailForm_dropdownOption]')]
+                        .filter(b => b.getClientRects().length && b.innerText.trim() === name);
+                    if (!opts.length) return false;
+                    opts[opts.length - 1].click();
+                    return true;
+                }""", name)
+            page.wait_for_timeout(800)
+            if not picked:
+                page.keyboard.press("Escape")
+        if drop.inner_text().strip() != name:
+            raise ClipError(f"카테고리 '{name}'를 고르지 못했습니다.")
+
+    def _verify_form(self, page: Any, description: str) -> None:
+        """채운 값이 그대로인지 확인(화면이 바뀌어 다른 칸에 들어갔으면 멈춤)."""
+        box = page.locator("textarea[class*=ClipDetailForm_textarea]").first
+        if box.input_value().strip() != description.strip():
+            raise ClipError("설명이 제대로 들어가지 않았습니다.")
+        drops = page.locator("button[class*=ClipDetailForm_dropdown]")
+        for i, name in enumerate(self.settings.category):
+            if name not in drops.nth(i).inner_text():
+                raise ClipError(f"카테고리 '{name}'가 선택되지 않았습니다.")
+        if self.settings.ai_label:
+            switch = page.locator('button[role=switch][aria-label="AI 활용 설정"]').first
+            if switch.get_attribute("aria-checked") != "true":
+                raise ClipError("AI 활용 설정을 켜지 못했습니다.")
+
+
+# ----- 순서·간격 (orchestrator의 클립 스레드가 씀) -----
+STARTED_STATES = ("uploading", "drafted", "done", "failed")   # 실제로 올리기를 시작한 것(하루 횟수에 셈)
+ACTIVE_HOURS = (9, 22)          # 한국 시간 9시~22시 사이에만 올린다(새벽 업로드는 기계처럼 보임)
+
+
+def pick_next(states: dict[int, dict[str, Any]], now: float, daily_max: int, min_gap_seconds: float,
+              tz: Any = None) -> int | None:
+    """올릴 차례인 작업 번호(가장 오래 기다린 것). 시간대·하루 횟수·간격에 걸리면 None.
+    states: 작업 번호 → checkpoint['clip']."""
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    tz = tz or ZoneInfo("Asia/Seoul")
+    here = datetime.fromtimestamp(now, tz)
+    if not ACTIVE_HOURS[0] <= here.hour < ACTIVE_HOURS[1]:
+        return None
+    started = [float(s.get("started_at") or 0) for s in states.values() if s.get("state") in STARTED_STATES]
+    today = [t for t in started if datetime.fromtimestamp(t, tz).date() == here.date()]
+    if len(today) >= daily_max:
+        return None
+    if started and now - max(started) < min_gap_seconds:
+        return None
+    queued = [(float(s.get("at") or 0), job_id) for job_id, s in states.items() if s.get("state") == "queued"]
+    return min(queued)[1] if queued else None

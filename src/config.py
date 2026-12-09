@@ -119,6 +119,13 @@ class Settings:
     youtube_category_id: str = ""     # 이미 올린 영상과 같게(scripts/youtube_auth.py inspect로 확인)
     youtube_ai_label: bool = False    # '변경되거나 합성된 콘텐츠' 표시
 
+    # 네이버 클립 자동 업로드(src/clip_upload.py, 에이서 크롬 원격 조종). 주 계정이라 기본 끔·하루 횟수 제한
+    clip_auto_upload: bool = False
+    clip_mode: str = "semi"           # semi: 설명까지 채워 임시저장(등록은 사람), full: 등록까지
+    clip_category: str = "경제/경제"   # 1차/2차 카테고리
+    clip_daily_max: int = 2
+    clip_min_gap_hours: float = 4.0
+
     @property
     def db_path(self) -> Path:
         return self.data_dir / "jobs.sqlite3"
@@ -184,4 +191,9 @@ def load_settings(env_file: Path | None = None) -> Settings:
         youtube_auto_upload=_env("YOUTUBE_AUTO_UPLOAD", "0") not in ("0", "false", "off", "no", ""),
         youtube_category_id=_env("YOUTUBE_CATEGORY_ID"),
         youtube_ai_label=_env("YOUTUBE_AI_LABEL", "0") not in ("0", "false", "off", "no", ""),
+        clip_auto_upload=_env("CLIP_AUTO_UPLOAD", "0") not in ("0", "false", "off", "no", ""),
+        clip_mode=_env("CLIP_MODE", d.clip_mode),
+        clip_category=_env("CLIP_CATEGORY", d.clip_category),
+        clip_daily_max=_env_int("CLIP_DAILY_MAX", d.clip_daily_max),
+        clip_min_gap_hours=float(_env("CLIP_MIN_GAP_HOURS", str(d.clip_min_gap_hours))),
     )

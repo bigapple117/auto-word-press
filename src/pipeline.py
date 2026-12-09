@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any, Callable, Collection, Sequence
 
 from src.ai_generator import ContentGenerator
+from src.clip_upload import ClipUploader
 from src.youtube_upload import YouTubeUploader
 from src.auto_refresh import FIGURE_WARNING, check_warnings, split_figures
 from src.blog_html import SectionImage, render_blog_html
@@ -68,6 +69,7 @@ class Services:
     find_values: Callable | None = find_current_values    # 기사 2곳 이상이 일치한 '올해 기준' 금액. None이면 건너뜀
     judge: Callable | None = None    # 대표 사진을 AI가 보고 고름(없거나 실패하면 검색 순서 첫 후보)
     youtube: Any = None              # 쇼츠 자동 업로드(꺼져 있으면 None → 텔레그램으로 직접 올리기 안내)
+    clip: Any = None                 # 네이버 클립 자동 업로드(꺼져 있으면 None)
 
     @classmethod
     def from_settings(cls, settings: Settings) -> "Services":
@@ -83,6 +85,7 @@ class Services:
             laws=LawClient(settings.law_oc) if settings.law_oc else None,
             judge=GeminiImageJudge.from_settings(settings),
             youtube=YouTubeUploader.from_settings(settings),
+            clip=ClipUploader.from_settings(settings),
         )
 
 
