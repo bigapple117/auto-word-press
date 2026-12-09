@@ -825,8 +825,12 @@ class Orchestrator:
         if getattr(self.svc, "clip", None) is None:
             return ""
         state = ((job.get("checkpoint") or {}).get("clip") or {}).get("state")
-        if state:
-            return "" if state in ("queued", "drafted", "done") else "네이버 클립은 자동으로 올리지 않습니다. 직접 올려 주세요."
+        if state:     # 안내를 다시 보내는 경우: 새로 기록하지 않고 지금 상태만 알린다
+            return {"queued": "네이버 클립은 정해진 간격에 맞춰 자동으로 올릴 차례를 기다리는 중입니다(직접 올리지 마세요).",
+                    "drafted": "네이버 클립 초안은 이미 만들어 두었습니다. 클립 크리에이터스 > 콘텐츠에서 초안을 열어 [등록]만 눌러 주세요.",
+                    "done": "네이버 클립에는 이미 자동으로 올렸습니다.",
+                    "skipped": "이 쇼츠는 네이버 클립에 자동으로 올리지 않았습니다. 직접 올려 주세요.",
+                    }.get(state, f"지난번 네이버 클립 자동 업로드가 끝나지 않았습니다. {CHECK_CLIP}")
         if mismatch is None or mismatch:
             return "숫자 확인이 필요해 네이버 클립에는 자동으로 올리지 않습니다. 확인 뒤 직접 올려 주세요."
         try:
@@ -841,9 +845,7 @@ class Orchestrator:
 
     def next_clip_job(self, now: float | None = None) -> int | None:
         s = self.svc.settings
-        states = {j["id"]: (j.get("checkpoint") or {}).get("clip") or {}
-                  for j in db.list_jobs(self.conn, status="published", limit=300)}
-        return pick_next_clip({k: v for k, v in states.items() if v}, now or time.time(),
+        return pick_next_clip(db.clip_states(self.conn), now or time.time(),
                               s.clip_daily_max, s.clip_min_gap_hours * 3600)
 
     def finish_clip(self, job_id: int) -> str | None:
@@ -899,15 +901,35 @@ class Orchestrator:
         else:
             text = f"[작업 {job_id}] 네이버 클립을 자동으로 올렸습니다. 클립 크리에이터스 > 콘텐츠에서 확인할 수 있습니다."
         log.info("작업 %s번 네이버 클립: %s", job_id, result.state)
-        try:
-            with _BOTTOM_LOCK:
-                if result.screenshot and result.screenshot.exists():
-                    self.svc.telegram.send_document(result.screenshot, text)
-                else:
-                    self.svc.telegram.send_text(text)
-        except Exception:  # noqa: BLE001
-            log.exception("작업 %s번 클립 결과 알림 실패", job_id)
+        self._clip_notice(job_id, text, result.screenshot)
         return result.state
+
+    def _clip_notice(self, job_id: int, text: str, screenshot: Path | None = None) -> None:
+        """클립 결과 안내. 장부는 이미 끝난 상태라 다시 보낼 기회가 없으니, 화면 전송이 실패하면 글로,
+        그것도 실패하면 잠시 뒤 한 번 더 보낸다."""
+        for attempt in range(3):
+            try:
+                with _BOTTOM_LOCK:
+                    if attempt == 0 and screenshot and screenshot.exists():
+                        self.svc.telegram.send_document(screenshot, text)
+                    else:
+                        self.svc.telegram.send_text(text)
+                return
+            except Exception:  # noqa: BLE001
+                log.exception("작업 %s번 클립 안내 전송 실패(%s번째)", job_id, attempt + 1)
+                if attempt == 1:
+                    time.sleep(30)
+
+    def recover_clip_uploads(self) -> list[int]:
+        """'uploading'으로 남은 작업(업로드 도중 실행기가 멈춤)을 실패로 바꾸고 확인을 요청한다.
+        클립 업로드는 이 스레드 하나만 하므로, 스레드가 시작할 때 남아 있는 'uploading'은 모두 멈춘 것이다."""
+        fixed = []
+        for job_id, state in db.clip_states(self.conn).items():
+            if state.get("state") == "uploading":
+                self._end_clip(job_id, state, "failed", "네이버 클립 자동 업로드 도중 실행기가 다시 시작됐습니다. "
+                               f"{CHECK_CLIP}\n영상·클립 설명은 업로드 안내 메시지에 있습니다.")
+                fixed.append(job_id)
+        return fixed
 
     def _end_clip(self, job_id: int, state: dict[str, Any], end: str, message: str) -> str:
         """자동 업로드를 끝낸 기록(skipped/failed)을 남긴 뒤 안내한다. 기록 실패는 그대로 올린다
@@ -918,9 +940,9 @@ class Orchestrator:
         except Exception:  # noqa: BLE001
             log.exception("작업 %s번 클립 기록 실패", job_id)
             if state.get("started_at"):
-                self._notify(f"[작업 {job_id}] {message}")
+                self._clip_notice(job_id, f"[작업 {job_id}] {message}")
             raise
-        self._notify(f"[작업 {job_id}] {message}")
+        self._clip_notice(job_id, f"[작업 {job_id}] {message}")
         return end
 
     def _skip_upload(self, job_id: int, state: dict[str, Any], message: str, kit: Any = None) -> None:
@@ -1114,6 +1136,10 @@ def run_forever(services: Services, stop: threading.Event | None = None) -> None
             def clip_upload() -> None:
                 """네이버 클립 업로드 전담. 장부의 'queued'를 하루 횟수·간격·시간대에 맞춰 하나씩 처리(clip_upload.pick_next)."""
                 orch = Orchestrator(db.connect(settings.db_path), services)
+                try:
+                    orch.recover_clip_uploads()
+                except Exception:  # noqa: BLE001
+                    log.exception("멈춘 네이버 클립 업로드 정리 실패")
                 while not stop.is_set():
                     try:
                         job_id = orch.next_clip_job()

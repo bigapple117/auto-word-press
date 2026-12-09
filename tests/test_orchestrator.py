@@ -1358,3 +1358,31 @@ def test_clip_helpers():
     assert is_login_page("https://nid.naver.com/nidlogin.login")
     assert is_login_page("https://clipcreators.naver.com/web/upload", "자동입력 방지문자를 입력해 주세요")
     assert not is_login_page("https://clipcreators.naver.com/web/upload", "동영상 업로드")
+
+
+def test_clip_reannounce_shows_state_and_recover_stuck_upload(env):
+    orch, svc, conn, _ = env
+    svc.clip = FakeClip()
+    job_id = _publish(env)
+    db.save_checkpoint(conn, job_id, "clip", {"state": "uploading", "started_at": 1, "at": 1})
+    orch.send_upload_kit(job_id, "https://jalcheck.com/x/")
+    assert "먼저 확인" in svc.telegram.videos[-1][1]              # 직접 올리라고만 하지 않음(중복 방지)
+    svc.telegram.texts.clear()
+    assert orch.recover_clip_uploads() == [job_id]               # 실행기 재시작 때 멈춘 업로드를 알림
+    assert db.get_job(conn, job_id)["checkpoint"]["clip"]["state"] == "failed"
+    assert "다시 시작됐습니다" in svc.telegram.texts[0] and orch.recover_clip_uploads() == []
+    assert db.clip_states(conn) == {job_id: db.get_job(conn, job_id)["checkpoint"]["clip"]}
+
+
+def test_clip_uploader_stops_chrome_when_tunnel_fails(monkeypatch, tmp_path):
+    from src.clip_upload import ClipError, ClipSettings, ClipUploader
+    u = ClipUploader(ClipSettings())
+    log = []
+    monkeypatch.setattr(u, "start_chrome", lambda: log.append("start"))
+    monkeypatch.setattr(u, "stop_chrome", lambda: log.append("stop"))
+    monkeypatch.setattr(u, "open_tunnel", lambda: (_ for _ in ()).throw(ClipError("포트 사용 중")))
+    video = tmp_path / "v.mp4"
+    video.write_bytes(b"x")
+    with pytest.raises(ClipError):
+        u.upload(video, "설명", tmp_path / "s.png")
+    assert log == ["start", "stop"]

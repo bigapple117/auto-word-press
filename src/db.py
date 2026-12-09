@@ -182,6 +182,13 @@ def get_job(conn: sqlite3.Connection, job_id: int) -> dict[str, Any] | None:
     return _row_to_dict(row)
 
 
+def clip_states(conn: sqlite3.Connection) -> dict[int, dict[str, Any]]:
+    """네이버 클립 장부가 있는 모든 작업(개수 제한 없이: 오래 기다린 차례·오늘 횟수가 빠지지 않게)."""
+    rows = conn.execute("SELECT id, json_extract(checkpoint, '$.clip') FROM jobs "
+                        "WHERE json_extract(checkpoint, '$.clip') IS NOT NULL").fetchall()
+    return {int(r[0]): json.loads(r[1]) for r in rows}
+
+
 def list_jobs(
     conn: sqlite3.Connection, status: str | None = None, limit: int = 50
 ) -> list[dict[str, Any]]:

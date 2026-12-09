@@ -153,9 +153,10 @@ class ClipUploader:
         초안 주소가 생긴 뒤 실패하면 ClipError 메시지에 초안 주소를 담는다(사람이 이어서 처리)."""
         if not video.exists():
             raise ClipError(f"영상 파일이 없습니다: {video.name}")
-        self.start_chrome()
-        tunnel = self.open_tunnel()
+        tunnel = None
         try:
+            self.start_chrome()
+            tunnel = self.open_tunnel()
             self.wait_cdp()
             from playwright.sync_api import sync_playwright
             with sync_playwright() as pw:
@@ -170,11 +171,12 @@ class ClipUploader:
                     except Exception:  # noqa: BLE001
                         pass
         finally:
-            tunnel.terminate()
-            try:
-                tunnel.wait(timeout=10)
-            except subprocess.TimeoutExpired:
-                tunnel.kill()
+            if tunnel is not None:
+                tunnel.terminate()
+                try:
+                    tunnel.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    tunnel.kill()
             self.stop_chrome()
 
     def _check_login(self, page: Any) -> None:
@@ -224,6 +226,9 @@ class ClipUploader:
             except Exception as exc:  # noqa: BLE001
                 page.screenshot(path=str(shot_path), full_page=True)
                 raise ClipError("[등록]을 눌렀지만 등록이 끝났는지 확인하지 못했습니다.") from exc
+            page.wait_for_timeout(2000)
+            if not page.url.startswith(BASE + "/web/") or is_login_page(page.url):
+                raise ClipError(f"[등록] 뒤 예상과 다른 화면으로 갔습니다({page.url[:80]}). 등록됐는지 확인해 주세요.")
             return ClipResult("done", draft, shot_path)
         except ClipError as exc:
             raise ClipError(f"{exc} 초안: {draft}") from exc
