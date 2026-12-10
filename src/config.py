@@ -77,6 +77,8 @@ class Settings:
     # 무료 크레딧(월 10달러)이 바닥나면 Gemini 자동 작업을 멈추고 텔레그램으로 유료 사용 여부를 묻는다(src/credit_gate.py)
     credit_gate: bool = True
     gemini_monthly_credit_usd: float = 10.0
+    # 대표 사진: 판별 전용 모델(gemini-decision-1)을 지금 판정기와 함께 돌려 기록만 남긴다(src/decision_judge.py, 2026-12-10 1주 시험)
+    decision_shadow: bool = True
 
     # 무료 스톡 이미지·영상
     pexels_api_key: str = ""
@@ -167,6 +169,7 @@ def load_settings(env_file: Path | None = None) -> Settings:
         gemini_flex=_env("GEMINI_FLEX", "1") not in ("0", "false", "off", "no"),
         gemini_cache=_env("GEMINI_CACHE", "0") not in ("0", "false", "off", "no", ""),
         credit_gate=_env("CREDIT_GATE", "1") not in ("0", "false", "off", "no"),
+        decision_shadow=_env("DECISION_SHADOW", "1") not in ("0", "false", "off", "no"),
         gemini_monthly_credit_usd=_env_float("GEMINI_MONTHLY_CREDIT_USD", d.gemini_monthly_credit_usd),
         pexels_api_key=_env("PEXELS_API_KEY"),
         pixabay_api_key=_env("PIXABAY_API_KEY"),

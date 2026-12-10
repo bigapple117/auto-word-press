@@ -53,6 +53,7 @@ class GeminiImageJudge:
     def __init__(self, client: Any, model: str) -> None:
         self.client = client
         self.model = model
+        self.last_usage: dict[str, int] | None = None   # 마지막 호출의 토큰 사용량(함께 돌려 보기 기록용)
 
     @classmethod
     def from_settings(cls, settings: Settings) -> "GeminiImageJudge":
@@ -64,6 +65,7 @@ class GeminiImageJudge:
         """고른 사진의 순번(0부터). 조건에 맞는 사진이 없으면 None."""
         if not previews:
             return None
+        self.last_usage = None
         try:
             parts: list[Any] = [JUDGE_INSTRUCTION.format(topic=topic, query=query, count=len(previews))]
             for i, path in enumerate(previews):
@@ -74,6 +76,7 @@ class GeminiImageJudge:
                 config=types.GenerateContentConfig(temperature=0, response_mime_type="application/json",
                                                    response_schema=RESPONSE_SCHEMA, max_output_tokens=4096),
             )
+            self.last_usage = _usage(resp)
             data = json.loads(getattr(resp, "text", "") or "")
             best = int(data["best"])
         except Exception as exc:  # noqa: BLE001 - 어떤 실패든 예전 방식으로 돌아가면 된다
@@ -86,6 +89,15 @@ class GeminiImageJudge:
             raise JudgeError(f"대표 사진 판정 응답이 범위를 벗어남: {best}")
         log.info("대표 사진 %s번 선택(%s): %s", best, topic, reason)
         return best
+
+
+def _usage(resp: Any) -> dict[str, int] | None:
+    meta = getattr(resp, "usage_metadata", None)
+    if meta is None:
+        return None
+    return {"prompt": getattr(meta, "prompt_token_count", None) or 0,
+            "output": getattr(meta, "candidates_token_count", None) or 0,
+            "thoughts": getattr(meta, "thoughts_token_count", None) or 0}
 
 
 def _mime(path: Path) -> str:

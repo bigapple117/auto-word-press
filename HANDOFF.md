@@ -1435,3 +1435,14 @@
 - 가족 공유 전용 계정안: Gemini Notebook은 가족 공유 혜택에 포함(googleone/answer/9004015), 한도 별도/공유 여부는 미기재. 전용 계정 정지가 본 계정에 번진다는 공식 규정은 없으나 '여러 계정으로 정책 위반' 정지 조항(accounts/answer/40695)이 있어 위험 0 아님.
 - 대안: 서버에서 Gemini API 그림 모델(Nano Banana 3) 직접 호출로 만화 자동 생성(1편 약 300원 추정, 공식 가격 미확인).
 - 결정: 지휘자 선택 3번 '보류'. 다시 할 땐 API 방법부터 공식 가격 확인 후 시험본 1편.
+
+## 2026-12-10 대표 사진 판별 모델 '함께 돌려 보기' 1주 시험 — 지시: 지휘자(12-10 선택 1번) / 작업: Claude(오라클2), 리뷰: Codex gpt-6-astra high(지적 1개 반영)
+- 결정: 판별 전용 모델 gemini-decision-1(REST v1beta/decisions, 입력 $0.10/100만 토큰, 출력 0)을 지금 판정기 옆에서 같은 사진 묶음으로 따로 판정해 기록만 남김. **실제 대표 사진은 지금 판정기(GEMINI_MODEL) 결과 그대로.** 교체는 1주 집계 뒤 지휘자 승인 후.
+- 방식(src/decision_judge.py): 사진마다 1회 호출, 예/아니오 질문 2개 — banned(얼굴 알아볼 수 있는 사람·상표·로고·크게 읽히는 외국어 글자, 어려운 처지 주제는 얼굴 더 엄격) ≥0.5면 탈락, fit(글 주제와 어울리는 장면) 최고 사진 선택, 모두 탈락이면 None. 한 문장으로 묶으면 0.50으로 흔들려 질문을 나눔(지휘자 플레이그라운드 시험). 후보 최대 4장을 동시에 물음.
+- google-genai는 2.34.0 그대로(3.2 이상 필요하지만 글 작성 코드 영향 방지), requests로 직접 호출. 키는 GEMINI_API_KEY(크레딧 연결 유료 프로젝트 키).
+- 기록: data/decision_shadow.csv(묶음 1줄: 지금/판별 선택, 판별 확률 [banned, fit], 판별 입력 토큰·시간, 지금 판정기 입력·출력·생각 토큰·시간, differ=1이면 서로 다른 사진). 판별 모델 오류(400·429·시간 초과)·기록 실패는 기록/로그만, 발행 흐름은 그대로. GeminiImageJudge에 last_usage 추가.
+- 스위치: .env DECISION_SHADOW(기본 1, 0이면 호출 안 함). credit_gate가 막으면(바닥·미확인) 판별 모델도 안 부르고 credit_paused로 기록(쓰던 글 마무리 중 포함).
+- 검증: 전체 테스트 982개 통과(tests/test_decision_judge.py 새로). 실제 1회 호출: risk-blog3-0(놓쳤던 공장 사진) banned 0.94, risk-blog1-0(얼굴 보이는 작업자) banned 0.76 → 둘 다 탈락, 2장 3,154토큰 1.7초.
+- 적용: 실행기 재시작 따로 안 함. 오늘 23:00 KST clip-daily-max-revert 타이머가 jalcheck-worker를 재시작하면서 켜짐(시작 = 12-10 23:00).
+- 집계: `.venv/bin/python scripts/decision_shadow_report.py --in-price <입력$> --out-price <출력$>`(지금 판정기 가격은 공식 가격표 확인). 오라클1 알림 예약 2026-12-18 09:10 KST(1주 결과 보고 + 교체 여부 질문).
+- 남은 일: 1주 뒤 교체 결정. 교체하면 GeminiImageJudge 자리에 판별 모델 판정을 넣고(rejudge_featured.py의 incumbent 방식도 함께 검토) 이 시험 코드는 정리.

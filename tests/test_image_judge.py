@@ -49,3 +49,14 @@ def test_bad_reply_raises(tmp_path, reply):
     judge, _ = make(reply)
     with pytest.raises(JudgeError):
         judge("t", "q", previews(tmp_path))
+
+
+def test_records_last_usage(tmp_path):
+    class Models:
+        def generate_content(self, **kw):
+            return SimpleNamespace(text=json.dumps({"best": 0, "reason": ""}),
+                                   usage_metadata=SimpleNamespace(prompt_token_count=2100, candidates_token_count=15,
+                                                                  thoughts_token_count=None))
+    judge = GeminiImageJudge(SimpleNamespace(models=Models()), "m")
+    assert judge("t", "q", previews(tmp_path)) == 0
+    assert judge.last_usage == {"prompt": 2100, "output": 15, "thoughts": 0}

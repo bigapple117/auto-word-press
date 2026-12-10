@@ -28,6 +28,7 @@ from src.current_values import find_current_values
 from src.recent_change import find_recent_changes
 from src.link_check import is_home
 from src.content_schema import MasterContent, slug_without_year
+from src.decision_judge import wrap as shadow_judge
 from src.image_judge import GeminiImageJudge
 from src.remote_reader import GeminiPageReader
 from src.source_fetcher import Source, fetch_sources
@@ -83,7 +84,7 @@ class Services:
             telegram=TelegramNotifier.from_settings(settings),
             screenshot=take_screenshot,
             laws=LawClient(settings.law_oc) if settings.law_oc else None,
-            judge=GeminiImageJudge.from_settings(settings),
+            judge=shadow_judge(GeminiImageJudge.from_settings(settings), settings),   # 판별 모델 함께 돌려 보기(기록만)
             youtube=YouTubeUploader.from_settings(settings),
             clip=ClipUploader.from_settings(settings),
         )
