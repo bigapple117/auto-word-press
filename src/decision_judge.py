@@ -10,9 +10,12 @@
   · fit: 글 주제와 어울리는 장면이다 → 남은 사진 중 가장 높은 사진을 고름. 모두 탈락이면 고르지 않음(None)
   질문을 한 문장에 묶으면 애매한 사진에서 0.50으로 흔들려 둘로 나눴다(지휘자 플레이그라운드 시험).
 - google-genai SDK(지금 2.34.0)는 이 API를 지원하지 않고(3.2 이상 필요), 올리면 글 작성 코드에 영향이 갈 수 있어
-  requests로 직접 부른다. 키는 지금 GEMINI_API_KEY(크레딧이 연결된 유료 프로젝트 키, 무료 키 아님).
-- 판별 모델의 어떤 오류(400 안전 차단·429·시간 초과 등)도 기록만 하고 발행 흐름은 막지 않는다.
-- 무료 크레딧이 바닥(credit_gate가 막음)이면 판별 모델은 부르지 않는다(쓰던 글 마무리 중에도).
+  requests로 직접 부른다.
+- 키: 결제 연결이 없는 별도 프로젝트의 무료 키(.env DECISION_API_KEY). 공개 사진·발행 글 제목만 보내므로 무료 등급의
+  학습 사용을 허용한다(지휘자 결정 2026-12-10). 글 작성용 GEMINI_API_KEY(크레딧·유료)로는 절대 대신 부르지 않는다.
+  무료 키라 크레딧 잔액(credit_gate)과 무관하다.
+- 키가 없으면 no_key, 무료 한도(429)면 http_429로 기록하고 판별만 건너뛴다. 어떤 오류(400 안전 차단·시간 초과 등)도
+  기록만 하고 발행 흐름은 막지 않는다.
 - 끄기: .env DECISION_SHADOW=0 후 실행기 재시작.
 """
 from __future__ import annotations
@@ -29,8 +32,6 @@ from pathlib import Path
 from typing import Any, Callable, Sequence
 
 import requests
-
-from src import credit_gate
 
 log = logging.getLogger(__name__)
 
@@ -144,12 +145,10 @@ def pick(scores: Sequence[Sequence[float]]) -> int | None:
 class ShadowJudge:
     """지금 판정기와 같은 모양(topic, query, previews) → 순번|None. 결과는 언제나 지금 판정기 것이다."""
 
-    def __init__(self, primary: Any, decision: DecisionJudge, data_dir: Path,
-                 allows: Callable[[], bool] = lambda: True) -> None:
+    def __init__(self, primary: Any, decision: DecisionJudge | None, data_dir: Path) -> None:
         self.primary = primary
-        self.decision = decision
+        self.decision = decision          # None이면 무료 키가 없어 판별을 건너뛴다(no_key 기록)
         self.path = Path(data_dir) / LOG_FILE
-        self.allows = allows
 
     def __call__(self, topic: str, query: str, previews: Sequence[Path]) -> int | None:
         started = time.monotonic()
@@ -173,8 +172,8 @@ class ShadowJudge:
         if not previews:
             return
         started = time.monotonic()
-        if not self.allows():
-            result = {"pick": None, "scores": [], "tokens": 0, "status": "credit_paused"}
+        if self.decision is None:
+            result = {"pick": None, "scores": [], "tokens": 0, "status": "no_key"}
         else:
             result = self.decision.judge(topic, query, previews)
         decision_ms = int((time.monotonic() - started) * 1000)
@@ -212,10 +211,10 @@ class ShadowJudge:
 
 def wrap(primary: Any, settings: Any) -> Any:
     """설정이 켜져 있으면 지금 판정기를 함께 돌려 보기로 감싼다. 꺼져 있으면 그대로."""
-    if not getattr(settings, "decision_shadow", False) or not settings.gemini_api_key:
+    if not getattr(settings, "decision_shadow", False):
         return primary
-    gate = credit_gate.CreditGate(settings.data_dir, getattr(settings, "credit_gate", True))
-    return ShadowJudge(primary, DecisionJudge(settings.gemini_api_key), settings.data_dir, gate.allows)
+    key = getattr(settings, "decision_api_key", "")      # 무료 키만. GEMINI_API_KEY로 대신하지 않는다
+    return ShadowJudge(primary, DecisionJudge(key) if key else None, settings.data_dir)
 
 
 __all__ = ["DecisionJudge", "ShadowJudge", "pick", "wrap"]

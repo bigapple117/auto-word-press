@@ -1445,4 +1445,5 @@
 - 검증: 전체 테스트 982개 통과(tests/test_decision_judge.py 새로). 실제 1회 호출: risk-blog3-0(놓쳤던 공장 사진) banned 0.94, risk-blog1-0(얼굴 보이는 작업자) banned 0.76 → 둘 다 탈락, 2장 3,154토큰 1.7초.
 - 적용: 실행기 재시작 따로 안 함. 오늘 23:00 KST clip-daily-max-revert 타이머가 jalcheck-worker를 재시작하면서 켜짐(시작 = 12-10 23:00).
 - 집계: `.venv/bin/python scripts/decision_shadow_report.py --in-price <입력$> --out-price <출력$>`(지금 판정기 가격은 공식 가격표 확인). 오라클1 알림 예약 28ca4f 2026-12-18 09:10 KST(1주 결과 보고 + 교체 여부 질문).
+- **12-10 변경(지휘자 결정): 판별 모델은 결제 연결 없는 별도 프로젝트의 무료 키 `.env DECISION_API_KEY`로만 부름.** 공개 사진·발행 글 제목만 보내므로 무료 등급의 학습 사용 허용. 키가 없으면 `no_key`, 무료 한도(429)면 `http_429`로 기록하고 판별만 건너뜀. GEMINI_API_KEY로 대신 부르지 않음(테스트로 고정). 무료라 credit_gate 연동은 뺌(`credit_paused` 상태 없어짐). 키는 SECRET_FIELDS에 넣어 설정 출력에서 가림. 12-10 현재 .env에 키 없음 → 지휘자가 넣은 뒤 실행기 재시작 때부터 기록 시작.
 - 남은 일: 1주 뒤 교체 결정. 교체하면 GeminiImageJudge 자리에 판별 모델 판정을 넣고(rejudge_featured.py의 incumbent 방식도 함께 검토) 이 시험 코드는 정리.

@@ -140,25 +140,29 @@ def test_shadow_primary_error_still_raised_and_logged(tmp_path):
     assert r["primary_status"].startswith("error") and r["decision_pick"] == "0" and r["differ"] == ""
 
 
-def test_credit_floor_skips_decision_call(tmp_path):
-    post, calls = fake_post({})
-    shadow = dj.ShadowJudge(Primary(0), dj.DecisionJudge("K", post), tmp_path, allows=lambda: False)
+def test_no_key_skips_decision_call(tmp_path):
+    shadow = dj.ShadowJudge(Primary(0), None, tmp_path)
     assert shadow("t", "q", previews(tmp_path)) == 0
-    assert calls == [] and rows(tmp_path)[0]["decision_status"] == "credit_paused"
+    r = rows(tmp_path)[0]
+    assert r["decision_status"] == "no_key" and r["differ"] == "" and r["primary_pick"] == "0"
 
 
-def test_wrap_switch_and_credit_gate(tmp_path):
+def test_wrap_uses_only_free_key(tmp_path):
     primary = Primary(0)
-    off = SimpleNamespace(decision_shadow=False, gemini_api_key="K", data_dir=tmp_path, credit_gate=True)
+    off = SimpleNamespace(decision_shadow=False, decision_api_key="FREE", gemini_api_key="PAID", data_dir=tmp_path)
     assert dj.wrap(primary, off) is primary
-    on = SimpleNamespace(decision_shadow=True, gemini_api_key="K", data_dir=tmp_path, credit_gate=True)
+    on = SimpleNamespace(decision_shadow=True, decision_api_key="FREE", gemini_api_key="PAID", data_dir=tmp_path)
     wrapped = dj.wrap(primary, on)
-    assert isinstance(wrapped, dj.ShadowJudge)
-    assert wrapped.allows() is False                         # 크레딧 상태를 아직 확인 못 함 → 판별 모델도 멈춤
-    (tmp_path / "credit_gate.json").write_text(json.dumps({"status": "ok"}))
-    assert wrapped.allows() is True
-    (tmp_path / "credit_gate.json").write_text(json.dumps({"status": "exhausted", "choice": None}))
-    assert wrapped.allows() is False
+    assert isinstance(wrapped, dj.ShadowJudge) and wrapped.decision.api_key == "FREE"
+    nokey = SimpleNamespace(decision_shadow=True, decision_api_key="", gemini_api_key="PAID", data_dir=tmp_path)
+    assert dj.wrap(primary, nokey).decision is None          # 유료 글 작성 키로 대신 부르지 않는다
+
+
+def test_free_limit_429_recorded(tmp_path):
+    post, _ = fake_post({0: (0.1, 0.9), 1: (0.1, 0.5)}, {0: 429, 1: 429})
+    shadow = dj.ShadowJudge(Primary(1), dj.DecisionJudge("FREE", post), tmp_path)
+    assert shadow("t", "q", previews(tmp_path, 2)) == 1
+    assert rows(tmp_path)[0]["decision_status"] == "http_429"
 
 
 def test_env_switch(monkeypatch, tmp_path):
@@ -169,3 +173,6 @@ def test_env_switch(monkeypatch, tmp_path):
     assert load_settings(env).decision_shadow is False
     monkeypatch.delenv("DECISION_SHADOW")
     assert load_settings(env).decision_shadow is True
+    monkeypatch.setenv("DECISION_API_KEY", "FREEKEY")
+    settings = load_settings(env)
+    assert settings.decision_api_key == "FREEKEY" and "FREEKEY" not in repr(settings)

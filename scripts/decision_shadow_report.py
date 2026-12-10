@@ -2,7 +2,8 @@
 
 사용: .venv/bin/python scripts/decision_shadow_report.py [--since YYYY-MM-DD] [--in-price 0.5 --out-price 3.0]
   --in-price/--out-price: 지금 판정기 모델의 100만 토큰당 달러(입력 / 출력+생각). 공식 가격표로 확인해 넣는다.
-  판별 모델은 입력 100만 토큰당 0.10달러, 출력 0(2026-12-10 공식 문서).
+  판별 모델은 무료 키(DECISION_API_KEY)로 불러 실제 비용 0. 유료로 바꿀 때 예상 비용은 입력 100만 토큰당 0.10달러,
+  출력 0(2026-12-10 공식 문서)으로 계산한다.
 """
 from __future__ import annotations
 
@@ -63,7 +64,7 @@ def main() -> int:
     print(f"지금 판정기({rows[-1]['primary_model']}): 입력 {p_in:,} / 출력+생각 {p_out:,} 토큰, "
           f"평균 {sum(p_ms) / len(p_ms) / 1000:.1f}초")
     print(f"판별 모델: 입력 {d_in:,} 토큰, 평균 {(sum(d_ms) / len(d_ms) / 1000) if d_ms else 0:.1f}초, "
-          f"비용 ${d_in * DECISION_USD_PER_M / 1e6:.4f} (약 {d_in * DECISION_USD_PER_M / 1e6 * a.usd_krw:.0f}원)")
+          f"유료였다면 ${d_in * DECISION_USD_PER_M / 1e6:.4f} (약 {d_in * DECISION_USD_PER_M / 1e6 * a.usd_krw:.0f}원, 실제는 무료 키라 0)")
     if a.in_price is not None and a.out_price is not None:
         usd = (p_in * a.in_price + p_out * a.out_price) / 1e6
         print(f"지금 판정기 비용: ${usd:.4f} (약 {usd * a.usd_krw:.0f}원)")
