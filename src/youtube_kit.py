@@ -112,7 +112,7 @@ class Amount:
 
 
 def amounts(text: str) -> list[Amount]:
-    """숫자와 단위(억·천만·만·천)를 읽는다. '36만 9천'처럼 큰 단위 뒤에 작은 단위가 이어지면 하나로 합친다."""
+    """숫자와 단위(억·천만·만·천)를 읽는다. '36만 9천'·'14만 8,000'처럼 큰 단위 뒤에 남은 자리가 이어지면 하나로 합친다."""
     out: list[Amount] = []
     starts: list[int] = []
     prev_end, prev_unit = -1, 0
@@ -125,7 +125,11 @@ def amounts(text: str) -> list[Amount]:
             continue
         if "." in digits:            # 소수점 아래 자리만큼 비교 단위를 잘게(1.5억 → 1천만 단위)
             unit = max(1, unit // 10 ** len(digits.split(".")[1]))
-        joined = (out and 1 < unit < prev_unit and m.group(2) and not text[prev_end:m.start()].strip())
+        right_after = out and not text[prev_end:m.start()].strip()
+        # '36만 9천'처럼 더 작은 단위가 이어지거나, '14만 8,000'처럼 큰 단위의 남은 자리를 숫자로 채운 경우
+        tail = (not m.group(2) and "." not in digits and prev_unit > 1
+                and prev_unit // 10 <= value < prev_unit)
+        joined = right_after and ((m.group(2) and 1 < unit < prev_unit) or tail)
         if joined:
             last = out[-1]
             out[-1] = Amount(text[starts[-1]:m.end()], last.digits, last.value + value, unit)

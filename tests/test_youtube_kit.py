@@ -102,3 +102,13 @@ def test_card_and_hook_numbers_are_checked():
     c = MasterContent.model_validate(data)
     post = "<p>2026년 기준 총급여 5,500만 원 이하</p>"
     assert numbers_missing_from_post(c, post) == ["쇼츠 위쪽 질문: 5,400만", "장면 1 카드: 5,400만"]
+
+
+def test_man_followed_by_plain_thousands_is_one_amount():
+    # '14만 8,000원'은 148,000원 하나다('8,000'을 따로 떼어 글에 없다고 하면 안 됨)
+    c = shorts_content("동절기 월 최대 14만 8,000원 감면")
+    assert numbers_missing_from_post(c, "<p>2026년</p><td>월 18,000원 ~ 148,000원</td>", all_digits=True) == []
+    assert numbers_missing_from_post(c, "<p>2026년</p><td>월 18,000원 ~ 140,000원</td>", all_digits=True) == ["장면 1: 14만 8,000"]
+    # 큰 단위의 남은 자리보다 작거나 큰 숫자는 합치지 않는다('5만 3개월', '1만 20,000')
+    assert [a.value for a in amounts("월 5만 3개월")] == [50000, 3]
+    assert [a.value for a in amounts("1만 20,000")] == [10000, 20000]
