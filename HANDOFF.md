@@ -1444,5 +1444,5 @@
 - 스위치: .env DECISION_SHADOW(기본 1, 0이면 호출 안 함). credit_gate가 막으면(바닥·미확인) 판별 모델도 안 부르고 credit_paused로 기록(쓰던 글 마무리 중 포함).
 - 검증: 전체 테스트 982개 통과(tests/test_decision_judge.py 새로). 실제 1회 호출: risk-blog3-0(놓쳤던 공장 사진) banned 0.94, risk-blog1-0(얼굴 보이는 작업자) banned 0.76 → 둘 다 탈락, 2장 3,154토큰 1.7초.
 - 적용: 실행기 재시작 따로 안 함. 오늘 23:00 KST clip-daily-max-revert 타이머가 jalcheck-worker를 재시작하면서 켜짐(시작 = 12-10 23:00).
-- 집계: `.venv/bin/python scripts/decision_shadow_report.py --in-price <입력$> --out-price <출력$>`(지금 판정기 가격은 공식 가격표 확인). 오라클1 알림 예약 2026-12-18 09:10 KST(1주 결과 보고 + 교체 여부 질문).
+- 집계: `.venv/bin/python scripts/decision_shadow_report.py --in-price <입력$> --out-price <출력$>`(지금 판정기 가격은 공식 가격표 확인). 오라클1 알림 예약 28ca4f 2026-12-18 09:10 KST(1주 결과 보고 + 교체 여부 질문).
 - 남은 일: 1주 뒤 교체 결정. 교체하면 GeminiImageJudge 자리에 판별 모델 판정을 넣고(rejudge_featured.py의 incumbent 방식도 함께 검토) 이 시험 코드는 정리.
