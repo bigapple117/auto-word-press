@@ -2,8 +2,8 @@
 
 연결 구조(오라클2 → 오라클1 → 에이서):
 - 에이서: 사용자 서비스 chrome-clip(크롬, 프로필 ~/.config/chrome-clip, 네이버 로그인 유지,
-  원격 조종 포트 127.0.0.1:9223). 필요할 때만 켜고 끝나면 끈다(메모리 약 0.5GB 절약).
-- 오라클2: socat이 127.0.0.1:19223을 열고, 접속마다 `ssh oracle-projects ssh -W 127.0.0.1:9223 acer`로 잇는다.
+  원격 조종 포트 127.0.0.1:9224, 9223은 젬 웹 크롬 chrome-gemini가 씀). 필요할 때만 켜고 끝나면 끈다(메모리 약 0.5GB 절약).
+- 오라클2: socat이 127.0.0.1:19224를 열고, 접속마다 `ssh oracle-projects ssh -W 127.0.0.1:9224 acer`로 잇는다.
   오라클2 열쇠는 에이서에 없고 오라클1 열쇠를 쓴다.
 - Playwright connect_over_cdp로 붙는다. 파일 선택(set_input_files)도 원격으로 전송된다.
 
@@ -51,8 +51,8 @@ class ClipSettings:
     mode: str = "semi"                      # semi: 등록 직전에 멈춤, full: 등록까지
     category: tuple[str, str] = ("경제", "경제")
     ai_label: bool = True                   # 'AI 활용 설정' 켬(사용자 규칙 11-22)
-    local_port: int = 19223
-    remote_port: int = 9223
+    local_port: int = 19224
+    remote_port: int = 9224             # 12-11: 9223은 chrome-gemini와 겹쳐 바꿈
     jump_host: str = "oracle-projects"      # 오라클1
     target_host: str = "acer"               # 오라클1의 ssh 설정 이름
     service: str = "chrome-clip"
@@ -107,7 +107,12 @@ class ClipUploader:
                               capture_output=True, text=True, timeout=timeout)
 
     def start_chrome(self) -> None:
-        r = self._ssh(f"systemctl --user start {self.settings.service}")
+        s = self.settings
+        # 클립 크롬이 꺼져 있는데 조종 포트를 다른 크롬이 쓰고 있으면, 그 크롬에 붙어 '로그인 필요'로 오판한다(12-11).
+        r = self._ssh(f"if ! systemctl --user is-active -q {s.service} && ss -Hltn 'sport = :{s.remote_port}' | grep -q .; "
+                      f"then echo PORT_BUSY; exit 3; fi; systemctl --user start {s.service}")
+        if "PORT_BUSY" in r.stdout:
+            raise ClipError(f"에이서 {s.remote_port} 포트를 다른 프로그램(다른 크롬)이 쓰고 있어 클립 크롬에 붙을 수 없습니다.")
         if r.returncode != 0:
             raise ClipError(f"에이서 크롬을 켜지 못했습니다: {(r.stderr or r.stdout).strip()[:200]}")
 
