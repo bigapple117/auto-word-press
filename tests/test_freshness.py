@@ -217,6 +217,28 @@ def test_sync_failure_count_restarts_when_modified_changes(env):
     assert failure["modified"] == "2026-02-01T00:00:00"
 
 
+def test_sync_account_error_stops_without_counting_post_failure(env, monkeypatch):
+    """지출 한도 같은 계정 오류는 글 탓이 아니므로 몇 번 겪어도 글을 건너뛰지 않는다."""
+    from google.genai import errors as genai_errors
+    deps, conn = env
+    deps.wp.posts = [post(1), post(2)]
+    blocked = genai_errors.ClientError(403, {"error": {"code": 403, "message": "Spend cap breached",
+                                                       "status": "PERMISSION_DENIED"}})
+
+    def refuse(*args):
+        raise blocked
+
+    with monkeypatch.context() as m:
+        m.setattr(deps.generator, "structured", refuse)
+        for _ in range(freshness.MAX_POST_FAILURES + 1):
+            planned, problems = freshness.sync_plans(deps, conn, TODAY)
+            assert planned == []
+            assert problems == ["글 1: ClientError", "Gemini 계정 오류라 나머지 글도 다음 점검으로 미룸"]
+    assert conn.execute("SELECT count(*) FROM failures").fetchone()[0] == 0
+    assert 2 not in deps.wp.calls
+    assert freshness.sync_plans(deps, conn, TODAY) == (["글 1", "글 2"], [])
+
+
 def test_sync_removes_unpublished_failure_records(env):
     deps, conn = env
     deps.wp.posts = [post(1), post(2)]

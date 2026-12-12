@@ -28,6 +28,8 @@ from zoneinfo import ZoneInfo
 
 from pydantic import BaseModel, Field, ValidationError
 
+from src import api_pause
+
 log = logging.getLogger(__name__)
 
 KST = ZoneInfo("Asia/Seoul")
@@ -226,6 +228,9 @@ def sync_plans(deps: Deps, conn: sqlite3.Connection, today: date, limit: int = M
         except Exception as exc:  # noqa: BLE001 - 한 글이 실패해도 나머지는 계속
             log.warning("글 %s번 유효기간 판단 실패: %s", pid, exc)
             problems.append(f"{title[:30]}: {exc.__class__.__name__}")
+            if api_pause.is_account_block(exc):      # 지출 한도·키 문제: 글 탓이 아니므로 실패로 세지 않고 다음 점검에서 다시
+                problems.append("Gemini 계정 오류라 나머지 글도 다음 점검으로 미룸")
+                break
             f = fails.get(pid)
             tries = f["tries"] + 1 if f and f["modified"] == p["modified_gmt"] else 1
             conn.execute("INSERT OR REPLACE INTO failures (post_id, modified, tries, last_error) VALUES (?, ?, ?, ?)",
