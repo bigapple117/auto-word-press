@@ -150,6 +150,10 @@ def _same_amount(said: Amount, written: int) -> bool:
     return near and (written // u * u == said.value or round(written / u) * u == said.value)
 
 
+# 쇼츠 제목의 '30초 정리'·'30초 핵심 체크'는 영상 길이를 뜻하는 말이라 글과 비교하지 않는다(12-14, 33번 오탐).
+VIDEO_LENGTH_PHRASE = re.compile(r"(?<![\d.,])\d{1,2}초\s*(?=(?:핵심\s*)?(?:정리|체크|요약))")
+
+
 def numbers_missing_from_post(content: MasterContent, post_html: str, all_digits: bool = False) -> list[str]:
     """쇼츠 영상(제목·대사)과 유튜브 설명에 쓰는 숫자 중 지금 글 본문에 없는 것을 '어디: 숫자'로 돌려준다.
 
@@ -161,7 +165,7 @@ def numbers_missing_from_post(content: MasterContent, post_html: str, all_digits
     written = amounts(post_text(post_html))
     written_digits = {a.digits for a in written}
     written_values = [a.value for a in written]
-    places = [("쇼츠 제목", content.shorts.title)]
+    places = [("쇼츠 제목", VIDEO_LENGTH_PHRASE.sub("", content.shorts.title))]
     places += [(f"장면 {i}", s.narration) for i, s in enumerate(content.shorts.scenes, 1)]
     # 화면에만 보이는 글자(위쪽 질문, 장면 카드)도 확인한다: 글을 고친 뒤 카드에 옛 숫자가 남을 수 있음
     places += [("쇼츠 위쪽 질문", content.shorts.hook)]

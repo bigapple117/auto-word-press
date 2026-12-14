@@ -112,3 +112,16 @@ def test_man_followed_by_plain_thousands_is_one_amount():
     # 큰 단위의 남은 자리보다 작거나 큰 숫자는 합치지 않는다('5만 3개월', '1만 20,000')
     assert [a.value for a in amounts("월 5만 3개월")] == [50000, 3]
     assert [a.value for a in amounts("1만 20,000")] == [10000, 20000]
+
+
+def test_video_length_phrase_in_title_is_not_compared():
+    def titled(title):
+        data = shorts_content("기준이 바뀌었습니다.").model_dump()
+        data["shorts"]["title"] = title
+        return MasterContent.model_validate(data)
+    post = "<p>2026년</p>"
+    for title in ("자격 요건 30초 정리", "한도 30초 핵심 체크", "납부 일정 45초 정리"):
+        assert numbers_missing_from_post(titled(title), post, all_digits=True) == []
+    # 영상 길이가 아닌 숫자는 같은 제목 안에서도 그대로 잡는다
+    assert numbers_missing_from_post(titled("만 34세 자격 30초 정리"), post, all_digits=True) == ["쇼츠 제목: 34"]
+    assert numbers_missing_from_post(titled("30초 안에 신청"), post, all_digits=True) == ["쇼츠 제목: 30"]
