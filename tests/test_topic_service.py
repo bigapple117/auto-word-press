@@ -37,7 +37,7 @@ class FakeTelegram:
 
 @pytest.fixture
 def env(tmp_path):
-    settings = SimpleNamespace(data_dir=tmp_path, db_path=tmp_path / "jobs.sqlite3")
+    settings = SimpleNamespace(data_dir=tmp_path, db_path=tmp_path / "jobs.sqlite3", topic_auto_pause_until=None)
     jobs = db.connect(settings.db_path)
     tg = FakeTelegram()
     found = {"cands": [cand("기초연금"), cand("부모급여"),

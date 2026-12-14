@@ -31,6 +31,14 @@ def test_nothing_before_9am_or_when_queue_is_full(env):
     assert env.calls == [] and env.tg.texts == []
 
 
+def test_pause_covers_the_last_day_in_korean_time_then_resumes(env):
+    env.settings.topic_auto_pause_until = date(2026, 11, 16)
+    assert auto_register_if_due(env.deps, now=AM9) is None
+    assert auto_register_if_due(env.deps, now=AM9 + timedelta(hours=14)) is None      # 같은 날 밤 11:10
+    assert env.calls == [] and jobs(env) == []
+    assert auto_register_if_due(env.deps, now=AM9 + timedelta(days=1)).startswith("자동 등록")
+
+
 def test_fills_up_to_target_with_button_registration(env):
     fill(env, 3)
     assert auto_register_if_due(env.deps, now=AM9) == "자동 등록 2편"

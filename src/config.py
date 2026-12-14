@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass, field, fields
+from datetime import date
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -42,6 +43,16 @@ def _env_int(name: str, default: int) -> int:
         return int(raw)
     except ValueError as exc:
         raise ValueError(f"{name} 값은 숫자여야 합니다: {raw!r}") from exc
+
+
+def _env_date(name: str) -> date | None:
+    raw = _env(name)
+    if not raw:
+        return None
+    try:
+        return date.fromisoformat(raw)
+    except ValueError as exc:
+        raise ValueError(f"{name} 값은 2026-12-24 같은 날짜여야 합니다: {raw!r}") from exc
 
 
 def _env_float(name: str, default: float) -> float:
@@ -81,6 +92,9 @@ class Settings:
     # 대표 사진: 판별 전용 모델(gemini-decision-1)을 지금 판정기와 함께 돌려 기록만 남긴다(src/decision_judge.py, 2026-12-10 1주 시험)
     decision_shadow: bool = True
     decision_api_key: str = ""   # 판별 모델 전용 무료 키(결제 없는 별도 프로젝트). 없으면 판별을 건너뜀
+
+    # 새 글 자동 등록을 이 날까지(한국 시간, 그날 포함) 쉼. 비우면 안 쉼. 아침 자동 발행·직접 등록은 그대로
+    topic_auto_pause_until: date | None = None
 
     # 무료 스톡 이미지·영상
     pexels_api_key: str = ""
@@ -174,6 +188,7 @@ def load_settings(env_file: Path | None = None) -> Settings:
         decision_shadow=_env("DECISION_SHADOW", "1") not in ("0", "false", "off", "no"),
         decision_api_key=_env("DECISION_API_KEY"),
         gemini_monthly_credit_usd=_env_float("GEMINI_MONTHLY_CREDIT_USD", d.gemini_monthly_credit_usd),
+        topic_auto_pause_until=_env_date("TOPIC_AUTO_PAUSE_UNTIL"),
         pexels_api_key=_env("PEXELS_API_KEY"),
         pixabay_api_key=_env("PIXABAY_API_KEY"),
         naver_client_id=_env("NAVER_CLIENT_ID"),

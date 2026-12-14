@@ -315,6 +315,9 @@ def auto_register_if_due(deps: TopicDeps, now: datetime | None = None) -> str | 
     - 텔레그램에 무엇을 넣었는지 알린다. 마음에 안 들면 승인 요청 때 [취소].
     """
     now = now or datetime.now(timezone.utc)
+    pause_until = deps.settings.topic_auto_pause_until
+    if pause_until and now.astimezone(topic_store.KST).date() <= pause_until:
+        return None
     jobs_conn = db.connect(deps.settings.db_path)
     store = topic_store.connect(deps.settings.data_dir / "topics.sqlite3")
     try:
