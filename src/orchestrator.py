@@ -27,7 +27,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator
 
-from src import db
+from src import audio_check, db
 from src.ai_generator import ModelBusyError
 from src.content_schema import MasterContent
 from src.pipeline import (PipelineError, Services, gather_sources, gathered_usable, job_dir, make_content,
@@ -102,6 +102,11 @@ class Orchestrator:
             raise PipelineError("'쇼츠만' 작업은 아직 지원하지 않습니다(유튜브 업로드 연결 후 지원)")
         with_shorts = mode == "blog_shorts"
         cp = job["checkpoint"]
+        # 대본·음성·영상 재생성 시 또는 예전 검사 실패 시 다시 확인한다.
+        if "audio_check" in cp and (cp["audio_check"].get("error") or
+                                    any(key not in cp for key in ("content", "tts", "video"))):
+            db.clear_checkpoint(self.conn, job_id, ("audio_check",))
+            cp.pop("audio_check")
 
         if "content" not in cp:
             target = refresh.target_of(job) or {}
@@ -149,6 +154,11 @@ class Orchestrator:
                 db.save_checkpoint(self.conn, job_id, "video", cp["video"])
                 db.update_fields(self.conn, job_id, video_path=cp["video"]["path"])
             video_path = Path(cp["video"]["path"])
+            if self.svc.settings.audio_check and "audio_check" not in cp:
+                script = " ".join(scene.narration for scene in content.shorts.scenes)
+                cp["audio_check"] = audio_check.check(cp["tts"].get("audio", ""), script)
+                if not cp["audio_check"]["error"]:
+                    db.save_checkpoint(self.conn, job_id, "audio_check", cp["audio_check"])
 
         current = db.get_job(self.conn, job_id)
         if "draft" not in cp:
@@ -527,6 +537,10 @@ class Orchestrator:
     def approval_warnings(self, cp: dict[str, Any], content: MasterContent, post_id: int) -> list[str]:
         draft = cp.get("draft") or {}
         warnings = list(cp["content"]["warnings"]) + ([draft["category_warning"]] if draft.get("category_warning") else [])
+        if "video" in cp and self.svc.settings.audio_check and cp.get("audio_check"):
+            warning = audio_check.approval_warning(cp["audio_check"])
+            if warning:
+                warnings.insert(0, warning)
         if cp.get("target"):
             warnings.insert(0, refresh.approval_note(cp["target"]))
             if cp.get("auto_apply"):

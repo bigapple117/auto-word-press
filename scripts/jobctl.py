@@ -113,7 +113,7 @@ def _run(args, settings, conn) -> int:
             db.set_status(conn, args.job_id, "canceled")
         removed = WordPressClient.from_settings(settings).delete_job_media(args.job_id)
         db.clear_checkpoint(conn, args.job_id, ("content", "tts", "media", "video", "draft", "approval", "kept_category", "news_gate",
-                                                   "gathered"))
+                                                   "gathered", "audio_check"))
         db.set_status(conn, args.job_id, "queued")
         print(f"작업 {args.job_id}번을 다시 쓰기 대기열에 넣었습니다(예전 사진 {len(removed)}장 삭제, 임시 글 번호 유지)")
     elif args.cmd == "redraft":

@@ -193,7 +193,9 @@ class FakeTG:
 
 
 @pytest.fixture
-def env(tmp_path):
+def env(tmp_path, monkeypatch):
+    monkeypatch.setattr("src.audio_check.transcribe", lambda audio, run: " ".join(
+        s["narration"] for s in good_data()["shorts"]["scenes"]))
     settings = Settings(data_dir=tmp_path / "data", wp_base_url="https://jalcheck.com",
                         credit_gate=False)   # 크레딧 게이트는 test_credit_gate에서 따로 시험
     calls = {"render": 0, "tts": 0}

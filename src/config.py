@@ -120,6 +120,7 @@ class Settings:
     gemini_tts_model: str = "gemini-3.8-flash-tts"
     gemini_tts_voice: str = "Erinome"
     tts_voice: str = "ko-KR-SunHiNeural"
+    audio_check: bool = True  # 쇼츠 음성을 받아써 대본과 다른 부분을 승인 요청에 표시
 
     # 웹 대시보드 (기본은 서버 안에서만 접속)
     web_host: str = "127.0.0.1"
@@ -202,6 +203,7 @@ def load_settings(env_file: Path | None = None) -> Settings:
         gemini_tts_model=_env("GEMINI_TTS_MODEL", d.gemini_tts_model),
         gemini_tts_voice=_env("GEMINI_TTS_VOICE", d.gemini_tts_voice),
         tts_voice=_env("TTS_VOICE", d.tts_voice),
+        audio_check=_env("AUDIO_CHECK", "1").lower() not in ("0", "false", "off", "no"),
         web_host=_env("WEB_HOST", d.web_host),
         web_port=_env_int("WEB_PORT", d.web_port),
         data_dir=_env_path("DATA_DIR", d.data_dir),
