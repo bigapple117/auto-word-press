@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import html
 import re
+from decimal import Decimal, InvalidOperation
 from dataclasses import dataclass
 
 from src.content_schema import MasterContent
@@ -126,6 +127,13 @@ def amounts(text: str) -> list[Amount]:
         if "." in digits:            # 소수점 아래 자리만큼 비교 단위를 잘게(1.5억 → 1천만 단위)
             unit = max(1, unit // 10 ** len(digits.split(".")[1]))
         right_after = out and not text[prev_end:m.start()].strip()
+        # '7천500만'은 7,500만이다(천 뒤에 붙은 '…만'을 따로 읽으면 7천·500만이 된다)
+        if (out and prev_unit == 10 ** 3 and prev_end == m.start() and m.group(2) == "만"
+                and "." not in digits and value < 10 ** 7 and out[-1].raw.endswith("천")):
+            last = out[-1]
+            out[-1] = Amount(text[starts[-1]:m.end()], last.digits, last.value * 10 ** 4 + value, 10 ** 4)
+            prev_end, prev_unit = m.end(), 10 ** 4
+            continue
         # '36만 9천'처럼 더 작은 단위가 이어지거나, '14만 8,000'처럼 큰 단위의 남은 자리를 숫자로 채운 경우
         tail = (not m.group(2) and "." not in digits and prev_unit > 1
                 and prev_unit // 10 <= value < prev_unit)
@@ -138,6 +146,13 @@ def amounts(text: str) -> list[Amount]:
             starts.append(m.start())
         prev_end, prev_unit = m.end(), unit
     return out
+
+
+def _decimal(digits: str) -> Decimal | None:
+    try:
+        return Decimal(digits).normalize()
+    except InvalidOperation:
+        return None
 
 
 def _same_amount(said: Amount, written: int) -> bool:
@@ -164,6 +179,7 @@ def numbers_missing_from_post(content: MasterContent, post_html: str, all_digits
     """
     written = amounts(post_text(post_html))
     written_digits = {a.digits for a in written}
+    written_decimals = {_decimal(a.digits) for a in written} - {None}
     written_values = [a.value for a in written]
     places = [("쇼츠 제목", VIDEO_LENGTH_PHRASE.sub("", content.shorts.title))]
     places += [(f"장면 {i}", s.narration) for i, s in enumerate(content.shorts.scenes, 1)]
@@ -178,7 +194,7 @@ def numbers_missing_from_post(content: MasterContent, post_html: str, all_digits
             if a.unit > 1:
                 found = any(_same_amount(a, w) for w in written_values)
             elif "." in a.digits:
-                found = a.digits in written_digits
+                found = a.digits in written_digits or _decimal(a.digits) in written_decimals   # 4.5와 4.50은 같은 값
             else:   # 값으로만 비교: '369,000원'과 글의 '36만 9천 원'은 같고, '36원'과 '36만 원'은 다르다
                 found = (len(a.digits) < 2 and not all_digits) or a.value in written_values
             item = f"{where}: {a.raw}"

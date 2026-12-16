@@ -125,3 +125,17 @@ def test_video_length_phrase_in_title_is_not_compared():
     # 영상 길이가 아닌 숫자는 같은 제목 안에서도 그대로 잡는다
     assert numbers_missing_from_post(titled("만 34세 자격 30초 정리"), post, all_digits=True) == ["쇼츠 제목: 34"]
     assert numbers_missing_from_post(titled("30초 안에 신청"), post, all_digits=True) == ["쇼츠 제목: 30"]
+
+
+def test_cheon_followed_by_man_is_one_amount():
+    # '7천500만'은 7,500만 원 하나다
+    assert [a.value for a in amounts("신혼부부 7천500만 원 이하")] == [75_000_000]
+    assert numbers_missing_from_post(shorts_content("신혼부부 7천500만 원 이하"), "<p>2026년 7,500만 원</p>", all_digits=True) == []
+    assert numbers_missing_from_post(shorts_content("신혼부부 7천500만 원 이하"), "<p>2026년 7,000만 원</p>", all_digits=True) == ["장면 1: 7천500만"]
+    # 띄어 쓴 경우와 '3천만'·'5천 원'은 지금처럼
+    assert [a.value for a in amounts("3천만 원, 5천 원")] == [30_000_000, 5_000]
+
+
+def test_decimal_with_trailing_zero_is_same_number():
+    assert numbers_missing_from_post(shorts_content("연 4.5% 고정금리"), "<p>2026년 연 4.50%</p>", all_digits=True) == []
+    assert numbers_missing_from_post(shorts_content("연 4.5% 고정금리"), "<p>2026년 연 4.52%</p>", all_digits=True) == ["장면 1: 4.5"]
