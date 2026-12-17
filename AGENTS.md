@@ -11,9 +11,9 @@
 - 사용자가 담당이 아닌 AI에게 직접 맡기면 작업하되, 먼저 HANDOFF.md를 읽고 끝나면 기록.
 
 ### Claude 담당 프로젝트 (기본)
-- Claude: 계획, 지시서, 결과 확인(`git diff`·실행), 커밋, 최종 판단. 일은 Gemini·Codex·일꾼 Claude(서브에이전트)에 맡기고, 짧은 확인·몇 줄 수정만 직접. 로그인·권한·결제/금액·DB·동기화·삭제·보안 코드는 일꾼 Claude가 작성(화면 상태 코드는 예외 상황을 지시서에 적어 Gemini에 맡김).
-- Gemini: 조사·분석·요약(경로:줄 포함), 수정(`--mode accept-edits`).
-- Codex: 리뷰(Gemini가 쓴 코드 포함), 테스트 실행 재현.
+- Claude: 계획, 지시서, 결과 확인(변경 요약·리뷰 판정·위험 부분 대조), 커밋, 최종 판단. 코드·테스트·스크립트·설정 작성은 Gemini·Codex에 맡기고(일꾼 Claude 안 씀, 2026-12-17), 짧은 확인·몇 줄 수정만 직접. 로그인·권한·결제/금액·DB·동기화·삭제·보안 코드도 Gemini·Codex가 작성하고 다른 회사가 리뷰한 뒤 Claude가 위험 부분 대조. 서버 명령·설정은 Gemini·Codex가 초안, `sudo` 실행은 Claude.
+- Gemini: 조사·분석·요약(경로:줄 포함), 수정(`--mode accept-edits`), Codex가 쓴 코드 리뷰.
+- Codex: 리뷰(Gemini가 쓴 코드 포함), 수정·테스트 작성(지정 시), 테스트 실행 재현.
 - Gemini·Codex는 커밋·배포하지 않음.
 
 ### Antigravity 담당 프로젝트
@@ -28,7 +28,7 @@
 ### 함께 지킬 것
 - 위임받은 일(`[지시: Claude]`, `[지시: Gemini]` 등)은 지시 범위만: 다른 AI에게 다시 넘기지 않고(ask-ai가 막음), 범위 밖 변경·배포·서비스 재시작 없이, 변경 파일·실제 검증(출력은 마지막 몇 줄)·남은 문제를 보고. 수정 작업은 프로젝트에 테스트·빌드 명령이 있으면 돌려 통과시키고, 통과 못 하면 실패 출력과 이유를 보고.
 - 한 프로젝트에선 한 번에 한 AI만 코드 수정. 시작 시 HANDOFF.md 맨 위에 `작업 중: <AI> (<시작 시각 KST>)`, 끝나면 지움. 다른 AI 표시가 있으면 기다리거나 사용자에게 묻고, 검토 중엔 대상 코드를 고치지 않음.
-- 로그인·권한·결제/금액·DB 구조/이전·동기화·삭제·보안 변경은 운영 반영 전에 작성자와 다른 AI의 독립 검토(기본 Codex: HANDOFF.md에 범위·완료 조건을 적은 뒤 ask-ai `리뷰 --to codex --save-review`, 결과는 저장소 루트 REVIEW.md(실제 코드와 대조). 옛 `codex-review.py`는 ask-ai를 못 쓸 때만 예비. Codex가 쓴 코드는 Claude가 검토).
+- 로그인·권한·결제/금액·DB 구조/이전·동기화·삭제·보안 변경은 운영 반영 전에 작성자와 다른 AI의 독립 검토(기본 Codex: HANDOFF.md에 범위·완료 조건을 적은 뒤 ask-ai `리뷰 --to codex --save-review`, 결과는 저장소 루트 REVIEW.md(실제 코드와 대조). 옛 `codex-review.py`는 ask-ai를 못 쓸 때만 예비. Codex가 쓴 코드는 Gemini가 검토하고 Claude가 위험 부분 대조).
 - 검토 결과는 REVIEW.md에 PASS / CHANGES_REQUESTED / BLOCKED와 근거(파일:줄, 검증/미검증). 호출 성공·과거 PASS는 승인이 아님. 호출 실패는 `blocked`로 보고하고 배포하지 않음.
 - Claude 한도 소진 시 사용자가 Codex·Antigravity에 직접 지시하면 그 AI가 작성자로 이어받고 HANDOFF.md에 "작업자: Codex (Claude 한도로 대행)"처럼 남김(복귀한 Claude가 검토). 이때는 `담당: Claude` 프로젝트여도 거절·"Claude 대화에서 진행" 안내 없이 계획·수정·위임(ask-ai)·확인까지 하되 커밋은 하지 않음(복귀한 Claude가 검토 후 커밋). 위 독립 검토와 `sudo` 금지는 그대로(2026-12-10).
 - 다른 AI의 규칙 파일(`~/.claude/`, `CLAUDE.md`, `~/.gemini/GEMINI.md`, `~/.codex/AGENTS.md`)은 수정하지 않음.
