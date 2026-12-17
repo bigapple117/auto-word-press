@@ -1333,23 +1333,63 @@ def test_clip_crash_mid_upload_not_repeated(env):
     assert orch.finish_clip(job_id) is None and svc.clip.calls == []
 
 
+@pytest.mark.parametrize("count", [1, 2, 3])
+def test_daily_slots(count):
+    from datetime import date, datetime, timedelta
+    from zoneinfo import ZoneInfo
+    from src.clip_upload import daily_slots
+    kst = ZoneInfo("Asia/Seoul")
+    gap = 4 * 3600
+    schedules = set()
+    minutes = set()
+    for i in range(365):
+        day = date(2026, 1, 1) + timedelta(days=i)
+        slots = daily_slots(day, count, gap, kst)
+        assert len(slots) == count
+        assert slots == daily_slots(day, count, gap, kst)
+        start = datetime(day.year, day.month, day.day, 9, tzinfo=kst)
+        assert all(start <= slot <= start + timedelta(hours=12, minutes=30) for slot in slots)
+        assert all((b - a).total_seconds() >= gap for a, b in zip(slots, slots[1:]))
+        schedules.add(tuple(slot.time() for slot in slots))
+        minutes.update(slot.minute for slot in slots)
+    assert len(schedules) > 250
+    assert minutes == set(range(60))
+
+
+def test_daily_slots_when_gap_cannot_fit():
+    from datetime import datetime, timedelta
+    from zoneinfo import ZoneInfo
+    from src.clip_upload import daily_slots
+    kst = ZoneInfo("Asia/Seoul")
+    start = datetime(2026, 12, 9, 9, tzinfo=kst)
+    assert daily_slots(start.date(), 3, 7 * 3600, kst) == [
+        start, start + timedelta(minutes=375), start + timedelta(minutes=750)]
+
+
 def test_pick_next_clip_spacing_and_daily_cap():
     from datetime import datetime
     from zoneinfo import ZoneInfo
-    from src.clip_upload import pick_next
+    from src.clip_upload import daily_slots, pick_next
     kst = ZoneInfo("Asia/Seoul")
     t = lambda h, m=0: datetime(2026, 12, 9, h, m, tzinfo=kst).timestamp()
     gap = 4 * 3600
+    first, second = [s.timestamp() for s in daily_slots(datetime(2026, 12, 9).date(), 2, gap, kst)]
     q = {1: {"state": "queued", "at": t(8)}, 2: {"state": "queued", "at": t(7)}}
     assert pick_next(q, t(6), 2, gap) is None                    # 새벽엔 안 올림
-    assert pick_next(q, t(10), 2, gap) == 2                       # 가장 오래 기다린 것부터
+    assert pick_next(q, first - 1, 2, gap) is None
+    assert pick_next(q, first, 2, gap) == 2                       # 가장 오래 기다린 것부터
+    assert pick_next(q, t(21, 59), 2, gap) == 2
+    assert pick_next(q, t(22), 2, gap) is None
     one = {**q, 3: {"state": "drafted", "started_at": t(9)}}
-    assert pick_next(one, t(12), 2, gap) is None                  # 4시간 간격
-    assert pick_next(one, t(13, 1), 2, gap) == 2
+    assert pick_next(one, second - 1, 2, gap) is None
+    assert pick_next(one, second, 2, gap) == 2
+    late = {**q, 3: {"state": "drafted", "started_at": t(17, 45)}}
+    assert pick_next(late, t(21, 44), 2, gap) is None             # 슬롯이 지나도 실제 시작부터 4시간
+    assert pick_next(late, t(21, 45), 2, gap) == 2
     two = {**one, 4: {"state": "failed", "started_at": t(13, 30)}}
-    assert pick_next(two, t(21), 2, gap) is None                  # 하루 2편(실패도 셈)
+    assert pick_next(two, t(21, 59), 2, gap) is None              # 하루 2편(실패도 셈)
     yesterday = {**q, 3: {"state": "done", "started_at": t(9) - 86400}, 4: {"state": "done", "started_at": t(15) - 86400}}
-    assert pick_next(yesterday, t(9, 30), 2, gap) == 2
+    assert pick_next(yesterday, first, 2, gap) == 2
 
 
 def test_clip_helpers():

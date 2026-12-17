@@ -18,12 +18,15 @@ from __future__ import annotations
 
 import json
 import logging
+import math
+import random
 import shlex
 import socket
 import subprocess
 import time
 import urllib.request
 from dataclasses import dataclass
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -297,11 +300,27 @@ STARTED_STATES = ("uploading", "drafted", "done", "failed")   # 실제로 올리
 ACTIVE_HOURS = (9, 22)          # 한국 시간 9시~22시 사이에만 올린다(새벽 업로드는 기계처럼 보임)
 
 
+def daily_slots(day: date, count: int, min_gap_seconds: float, tz) -> list[datetime]:
+    """날짜별로 재현 가능한 업로드 시각을 정하고 마감 전 30분은 비워 둔다."""
+    if count <= 0:
+        return []
+    opening, closing = ACTIVE_HOURS
+    start = datetime(day.year, day.month, day.day, opening, tzinfo=tz)
+    span = max(0, (closing - opening) * 60 - 30)
+    gap = max(0, math.ceil(min_gap_seconds / 60))
+    # 필요한 간격을 먼저 빼고 남은 분을 뽑아 정렬하면 재추첨할 필요가 없다.
+    spare = span - gap * (count - 1)
+    if spare < 0:
+        return [start + timedelta(minutes=span * i / (count - 1)) for i in range(count)]
+    rng = random.Random(day.isoformat())
+    offsets = sorted(rng.randint(0, spare) for _ in range(count))
+    return [start + timedelta(minutes=offset + i * gap) for i, offset in enumerate(offsets)]
+
+
 def pick_next(states: dict[int, dict[str, Any]], now: float, daily_max: int, min_gap_seconds: float,
               tz: Any = None) -> int | None:
     """올릴 차례인 작업 번호(가장 오래 기다린 것). 시간대·하루 횟수·간격에 걸리면 None.
     states: 작업 번호 → checkpoint['clip']."""
-    from datetime import datetime
     from zoneinfo import ZoneInfo
     tz = tz or ZoneInfo("Asia/Seoul")
     here = datetime.fromtimestamp(now, tz)
@@ -312,6 +331,9 @@ def pick_next(states: dict[int, dict[str, Any]], now: float, daily_max: int, min
     if len(today) >= daily_max:
         return None
     if started and now - max(started) < min_gap_seconds:
+        return None
+    slots = daily_slots(here.date(), daily_max, min_gap_seconds, tz)
+    if here < slots[len(today)]:
         return None
     queued = [(float(s.get("at") or 0), job_id) for job_id, s in states.items() if s.get("state") == "queued"]
     return min(queued)[1] if queued else None
