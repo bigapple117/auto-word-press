@@ -117,13 +117,14 @@ class Orchestrator:
             must_read = (auto_refresh.auto_info(job) or {}).get("urls") or ()   # 근거 변경 자동 갱신: 바뀐 페이지
             # 자료는 따로 저장해, Gemini가 바빠 다시 시도할 때 페이지 읽기·법령·최근 변경 확인을 반복하지 않는다
             gathered = cp.get("gathered")
-            if not gathered_usable(gathered, job["topic"], must_read):
-                gathered = gather_sources(self.svc, job["topic"], must_read)
+            given = cp.get("given_sources") or ()
+            if not gathered_usable(gathered, job["topic"], must_read, given=given):
+                gathered = gather_sources(self.svc, job["topic"], must_read, given=given)
                 db.save_checkpoint(self.conn, job_id, "gathered", gathered)
             if api_pause.stale(cp.get("paused_at")) and "stale_ok" not in cp:
                 self._stale_gate(job, gathered)   # 7일 넘게 멈췄던 글: 바뀐 제도가 보이면 묻고 멈춤(_HeldForCheck)
             cp["content"] = make_content(self.svc, job["topic"], seconds, checks=checks, must_read=must_read,
-                                         gathered=gathered, recent_titles=recent, keep_title=keep_title)
+                                         gathered=gathered, recent_titles=recent, keep_title=keep_title, given=given)
             db.save_checkpoint(self.conn, job_id, "content", cp["content"])
             db.clear_checkpoint(self.conn, job_id, ("gathered", "news_gate"))   # 글에 자료가 함께 저장되므로 비움
             cp.pop("news_gate", None)                                         # 글이 바뀌었으니 뉴스 주제 판정도 새로

@@ -159,6 +159,20 @@ def test_skips_job_with_unchecked_facts(guard):
     assert db.get_job(conn, a)["status"] == "awaiting_approval"
 
 
+def test_given_requires_manual_publish(guard):
+    g, orch, svc, conn = guard
+    source = {"url": "https://example.com/faq", "title": "FAQ", "text": "문의 방법"}
+    a = db.create_job(conn, "A", checkpoint={"manual_publish": True, "given_sources": [source]})
+    orch.run_once()
+    (b,) = awaiting(orch, conn, "B")
+    assert g.run_if_due(at(8)) == f"자동 발행: 작업 {b}번"
+    job = db.get_job(conn, a)
+    assert job["status"] == "awaiting_approval"
+    assert job["checkpoint"]["content"]["sources"][0] == dict(source, id="S1", via="given")
+    nonce = job["checkpoint"]["approval"]["nonce"]
+    assert orch.handle_decision(Decision(a, "publish", nonce, "cb", 1)) == "발행했습니다"
+
+
 def test_only_held_jobs_notifies_and_publishes_nothing(guard):
     g, orch, svc, conn = guard
     svc.generator.hold_topics = {"A"}

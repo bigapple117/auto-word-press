@@ -11,7 +11,7 @@ from contextlib import nullcontext
 import logging
 import subprocess
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 from pathlib import Path
@@ -147,7 +147,8 @@ class _News:
 GATHER_TTL_HOURS = 24   # 저장해 둔 자료를 다시 쓰는 기간(그보다 오래되면 공식 페이지가 바뀌었을 수 있어 새로 읽음)
 
 
-def gather_sources(svc: Services, topic: str, must_read: Sequence[str] = ()) -> dict:
+def gather_sources(svc: Services, topic: str, must_read: Sequence[str] = (),
+                   given: Sequence[dict] = ()) -> dict:
     """글쓰기 자료 모으기(공식 자료·법령·최근 변경·뉴스). 체크포인트에 저장할 수 있는 형태로 돌려준다.
     Gemini가 바빠 15분 뒤 다시 시도할 때 페이지 읽기·법령 고르기·최근 변경 확인(Gemini 호출 포함)을 반복하지 않으려고
     글쓰기와 나눴다(2026-11-23)."""
@@ -161,6 +162,10 @@ def gather_sources(svc: Services, topic: str, must_read: Sequence[str] = ()) -> 
         log.warning("뉴스 검색 실패: %s", exc)
         news = []
     sources, errors = svc.fetch(urls, max_sources=MAX_SOURCES, fallback=svc.reader) if urls else ([], [])
+    if given:
+        supplied = [Source(f"S{i}", s["url"], s["title"], s["text"], via="given")
+                    for i, s in enumerate(given, 1)]
+        sources = supplied + [replace(s, id=f"S{i}") for i, s in enumerate(sources, len(supplied) + 1)]
     if not sources:
         # 법령 조문만으로는 신청 방법·기간·누리집을 쓸 수 없으므로 공식 안내 자료가 꼭 있어야 한다
         raise PipelineError("읽을 수 있는 공식 자료를 찾지 못했습니다: " + " / ".join(errors[:3]))
@@ -192,6 +197,7 @@ def gather_sources(svc: Services, topic: str, must_read: Sequence[str] = ()) -> 
         "at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "topic": topic,
         "must_read": list(must_read),
+        "given": [s["url"] for s in given],
         "sources": [{"id": s.id, "url": s.url, "title": s.title, "via": s.via, "text": s.text} for s in sources],
         "errors": list(errors),
         "news": [{"published": n.published, "title": n.title, "url": n.url} for n in news],
@@ -207,10 +213,11 @@ _AI_STEP_FAILURES = ("ModelBusyError", "조문 고르기 실패", "최근 변경
 
 
 def gathered_usable(gathered: Any, topic: str, must_read: Sequence[str] = (),
-                    now: datetime | None = None) -> bool:
+                    now: datetime | None = None, given: Sequence[dict] = ()) -> bool:
     """저장해 둔 자료를 다시 써도 되나: 같은 주제·같은 필수 주소, GATHER_TTL_HOURS 안, AI 단계 실패 흔적 없음."""
     if not isinstance(gathered, dict) or gathered.get("topic") != topic \
-            or list(gathered.get("must_read") or []) != list(must_read):
+            or list(gathered.get("must_read") or []) != list(must_read) \
+            or gathered.get("given", []) != [s["url"] for s in given]:
         return False
     if any(m in str(e) for e in gathered.get("errors") or [] for m in _AI_STEP_FAILURES):
         return False
@@ -223,12 +230,13 @@ def gathered_usable(gathered: Any, topic: str, must_read: Sequence[str] = (),
 
 def make_content(svc: Services, topic: str, target_seconds: int, checks: Sequence[str] = (),
                  must_read: Sequence[str] = (), gathered: dict | None = None,
-                 recent_titles: Sequence[str] = (), keep_title: str | None = None) -> dict:
+                 recent_titles: Sequence[str] = (), keep_title: str | None = None,
+                 given: Sequence[dict] = ()) -> dict:
     """must_read: 꼭 읽을 주소(근거 페이지가 바뀌어 자동 등록된 갱신이면 그 페이지). 검색 결과보다 앞에 둔다.
     gathered: gather_sources 결과(재시도 때 저장해 둔 것). 없으면 새로 모은다.
     recent_titles: 최근 글 제목(새 제목이 같은 틀을 피하게). keep_title: 발행 글 갱신이면 원래 제목(그대로 유지)."""
     if gathered is None:
-        gathered = gather_sources(svc, topic, must_read)
+        gathered = gather_sources(svc, topic, must_read, given)
     sources = sources_from(gathered["sources"])
     errors = list(gathered["errors"])
     news = [_News(**n) for n in gathered["news"]]

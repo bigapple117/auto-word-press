@@ -17,6 +17,7 @@ import signal
 import sys
 import threading
 from pathlib import Path
+from urllib.parse import urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
@@ -41,6 +42,23 @@ def _refresh_blocked(conn, settings, job_id: int) -> bool:
     return bool(reason)
 
 
+def _read_given(path: str) -> dict[str, str]:
+    try:
+        url, title, body = Path(path).read_text(encoding="utf-8-sig").split("\n", 2)
+    except (OSError, ValueError) as exc:
+        raise argparse.ArgumentTypeError(f"{path}: UTF-8 파일에 URL, 제목, 본문을 줄로 나눠 적어 주세요 ({exc})") from exc
+    url, body = url.strip(), body.strip()
+    try:
+        parsed = urlsplit(url)
+        if parsed.scheme not in ("http", "https") or not parsed.hostname or any(c.isspace() for c in url):
+            raise ValueError
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"{path}: 첫 줄에 http/https URL을 적어 주세요") from exc
+    if not 1 <= len(body) <= 20_000:
+        raise argparse.ArgumentTypeError(f"{path}: 본문은 1~20000자여야 합니다")
+    return {"url": url, "title": title.strip(), "text": body}
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -48,6 +66,8 @@ def main() -> int:
     a.add_argument("topic")
     a.add_argument("--mode", default="blog_shorts", choices=["blog_shorts", "blog"])
     a.add_argument("--seconds", type=int, default=30)
+    a.add_argument("--given", action="append", type=_read_given, metavar="파일",
+                   help="직접 읽은 자료(첫 줄 URL, 다음 줄 제목, 이후 본문). 여러 번 지정 가능, 수동 발행 전용")
     a.add_argument("--ref", default=None, help="중복 등록 방지용 출처 번호(예: 시트 행)")
     rf = sub.add_parser("refresh", help="발행된 글을 같은 주소에서 고쳐 쓰기(승인 후 반영)")
     rf.add_argument("post_id", type=int)
@@ -73,7 +93,9 @@ def main() -> int:
 
 def _run(args, settings, conn) -> int:
     if args.cmd == "add":
-        job_id = db.create_job(conn, args.topic, args.mode, args.seconds, source="cli", source_ref=args.ref)
+        checkpoint = {"given_sources": args.given, "manual_publish": True} if args.given else None
+        job_id = db.create_job(conn, args.topic, args.mode, args.seconds, source="cli", source_ref=args.ref,
+                               checkpoint=checkpoint)
         print(f"작업 {job_id}번 등록: {args.topic} ({args.mode}, {args.seconds}초)")
     elif args.cmd == "refresh":
         from src import freshness, refresh, source_watch

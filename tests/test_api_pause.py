@@ -139,8 +139,8 @@ def _stale_job(conn, topic, days=8):
 def _with_changes(monkeypatch, recent, errors=()):
     real = orch_mod.gather_sources
 
-    def gather(svc, topic, must_read=()):
-        g = real(svc, topic, must_read)
+    def gather(svc, topic, must_read=(), given=()):
+        g = real(svc, topic, must_read, given)
         return {**g, "recent_changes": recent, "errors": list(g["errors"]) + list(errors)}
     monkeypatch.setattr(orch_mod, "gather_sources", gather)
 

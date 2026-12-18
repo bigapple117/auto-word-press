@@ -59,9 +59,13 @@ def fact_hold(job: dict[str, Any]) -> bool:
     return bool((content.get("fact_check") or {}).get("hold"))
 
 
+def _manual_publish(job: dict[str, Any]) -> bool:
+    return bool((job.get("checkpoint") or {}).get("manual_publish"))
+
+
 def auto_hold(job: dict[str, Any]) -> bool:
-    """아침 자동 발행에서 뺄 글: 사실 확인 보류 또는 뉴스 주제 추가 조건 불통과(news_gate)."""
-    return fact_hold(job) or news_gate.hold(job)
+    """수동 발행 전용, 사실 확인 보류, 뉴스 주제 추가 조건 불통과 글은 자동 발행에서 뺀다."""
+    return _manual_publish(job) or fact_hold(job) or news_gate.hold(job)
 
 
 class DailyGuard:
@@ -126,7 +130,7 @@ class DailyGuard:
             if listed["id"] in tried or not refresh.is_refresh(listed):
                 continue
             job = db.get_job(self.orch.conn, listed["id"])
-            if not job or not auto_refresh.due(job, now):
+            if not job or _manual_publish(job) or not auto_refresh.due(job, now):
                 continue
             approval = job["checkpoint"].get("approval") or {}
             if not approval.get("nonce"):
@@ -147,16 +151,16 @@ class DailyGuard:
         return "갱신 자동 반영 — " + ", ".join(notes) if notes else None
 
     def _only_held(self, held: list[int]) -> tuple[str, bool, None]:
-        self.orch._notify("[아침 자동 발행] 승인 대기 글이 모두 사람 확인이 필요한 글(사실 확인에서 근거를 못 찾은 문장, "
+        self.orch._notify("[아침 자동 발행] 승인 대기 글이 모두 사람 확인이 필요한 글(수동 발행 전용, 사실 확인 보류 "
                           f"또는 뉴스 주제 추가 조건 불통과)이라 자동 발행하지 않았습니다(작업 {', '.join(map(str, held))}번).\n"
-                          "승인 요청의 '사실 확인'·'[뉴스 주제: 버튼 승인 필요]' 항목을 보고 직접 [발행]을 눌러 주세요.")
+                          "승인 요청과 근거 자료를 확인하고 직접 [발행]을 눌러 주세요.")
         return "사실 확인 보류 글만 있음", True, None
 
     def publish_oldest(self, rejected: list[int]) -> tuple[str, bool, int | None]:
         """(기록용 문장, 오늘 일을 끝냈는지, 결과를 지켜볼 작업 번호). 거절된 글 번호는 rejected에 더한다."""
         # 갱신 작업은 사람이 직접 승인할 때만 반영(아침 자동 발행에서 뺀다)
         waiting = [j for j in self.orch.awaiting_jobs() if j["id"] not in rejected and not refresh.is_refresh(j)]
-        held = [j["id"] for j in waiting if fact_hold(j)]   # 뉴스 주제 조건은 차례가 온 글만 아래에서 다시 확인
+        held = [j["id"] for j in waiting if _manual_publish(j) or fact_hold(j)]   # 뉴스 조건은 아래에서 재확인
         jobs = [j for j in waiting if j["id"] not in held]
         if not jobs:
             if rejected:
