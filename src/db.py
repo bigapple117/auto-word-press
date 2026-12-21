@@ -189,6 +189,13 @@ def clip_states(conn: sqlite3.Connection) -> dict[int, dict[str, Any]]:
     return {int(r[0]): json.loads(r[1]) for r in rows}
 
 
+def youtube_states(conn: sqlite3.Connection) -> dict[int, dict[str, Any]]:
+    """유튜브 장부가 있는 모든 작업(개수 제한 없이: 멈춘 업로드가 빠지지 않게)."""
+    rows = conn.execute("SELECT id, json_extract(checkpoint, '$.youtube') FROM jobs "
+                        "WHERE json_extract(checkpoint, '$.youtube') IS NOT NULL ORDER BY id").fetchall()
+    return {int(r[0]): json.loads(r[1]) for r in rows}
+
+
 def list_jobs(
     conn: sqlite3.Connection, status: str | None = None, limit: int = 50
 ) -> list[dict[str, Any]]:

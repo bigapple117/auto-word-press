@@ -1253,6 +1253,154 @@ def test_finish_upload_ledger_failure_keeps_queued_and_no_manual_prompt(env, mon
     assert orch.finish_upload(job_id) == "https://youtube.com/shorts/VID123"
 
 
+def test_recover_youtube_uploads_marks_failed_and_notifies(env):
+    from src.orchestrator import CHECK_STUDIO
+    orch, svc, conn, _ = env
+    svc.youtube = FakeYouTube()
+    stuck_id = db.create_job(conn, "멈춘 쇼츠")
+    queued_id = db.create_job(conn, "대기 쇼츠")
+    done_id = db.create_job(conn, "끝난 쇼츠")
+    stuck = {"state": "uploading", "post_url": "https://jalcheck.com/post-1/", "at": 100}
+    queued = {"state": "queued", "post_url": "https://jalcheck.com/post-2/", "at": 200}
+    done = {"state": "done", "video_id": "VID99", "url": "https://youtube.com/shorts/VID99", "at": 300}
+    db.save_checkpoint(conn, stuck_id, "youtube", stuck)
+    db.save_checkpoint(conn, queued_id, "youtube", queued)
+    db.save_checkpoint(conn, done_id, "youtube", done)
+    assert db.youtube_states(conn) == {stuck_id: stuck, queued_id: queued, done_id: done}
+
+    assert orch.recover_youtube_uploads() == [stuck_id]
+    yt = db.get_job(conn, stuck_id)["checkpoint"]["youtube"]
+    assert yt["state"] == "failed" and yt["post_url"] == "https://jalcheck.com/post-1/"
+    assert "다시 시작됐습니다" in yt["error"] and isinstance(yt["at"], int) and yt["at"] >= 100
+    assert len(svc.telegram.texts) == 1
+    assert f"[작업 {stuck_id}] 유튜브 자동 업로드 도중 실행기가 다시 시작됐습니다" in svc.telegram.texts[0]
+    assert CHECK_STUDIO in svc.telegram.texts[0] and "업로드 안내 메시지" in svc.telegram.texts[0]
+    assert svc.youtube.calls == []
+    assert db.get_job(conn, queued_id)["checkpoint"]["youtube"] == queued
+    assert db.get_job(conn, done_id)["checkpoint"]["youtube"] == done
+
+    assert orch.recover_youtube_uploads() == []                      # 두 번째 호출은 빈 목록·중복 안내 없음
+    assert len(svc.telegram.texts) == 1 and svc.youtube.calls == []
+
+
+def test_recover_youtube_uploads_continues_when_one_record_fails(env, monkeypatch):
+    orch, svc, conn, _ = env
+    svc.youtube = FakeYouTube()
+    first = db.create_job(conn, "첫째 멈춤")
+    second = db.create_job(conn, "둘째 멈춤")
+    db.save_checkpoint(conn, first, "youtube", {"state": "uploading", "post_url": "https://jalcheck.com/1/", "at": 1})
+    db.save_checkpoint(conn, second, "youtube", {"state": "uploading", "post_url": "https://jalcheck.com/2/", "at": 2})
+
+    real = db.save_checkpoint
+
+    def flaky(c, jid, stage, data):
+        if jid == first and stage == "youtube":
+            raise sqlite3.OperationalError("잠김")
+        return real(c, jid, stage, data)
+
+    monkeypatch.setattr(db, "save_checkpoint", flaky)
+    assert orch.recover_youtube_uploads() == [second]                # 기록 실패 건은 목록에서 제외
+    assert db.get_job(conn, first)["checkpoint"]["youtube"]["state"] == "uploading"
+    assert db.get_job(conn, second)["checkpoint"]["youtube"]["state"] == "failed"
+    assert any(f"[작업 {first}]" in t for t in svc.telegram.texts)
+    assert any(f"[작업 {second}]" in t for t in svc.telegram.texts)
+    assert svc.youtube.calls == []
+
+    monkeypatch.setattr(db, "save_checkpoint", real)
+    assert orch.recover_youtube_uploads() == [first]                 # 다음 재시작 때 다시 정리
+    assert db.get_job(conn, first)["checkpoint"]["youtube"]["state"] == "failed"
+
+
+def test_recover_youtube_uploads_survives_telegram_failure(env, monkeypatch):
+    from src import orchestrator
+    orch, svc, conn, _ = env
+    svc.youtube = FakeYouTube()
+    job_id = db.create_job(conn, "알림 실패 시험")
+    db.save_checkpoint(conn, job_id, "youtube", {"state": "uploading", "post_url": "https://jalcheck.com/p/", "at": 1})
+    sleeps = []
+    attempts = {"n": 0}
+    monkeypatch.setattr(orchestrator.time, "sleep", sleeps.append)
+
+    def fail_send(*a, **kw):
+        attempts["n"] += 1
+        raise RuntimeError("텔레그램 오류")
+
+    svc.telegram.send_text = fail_send
+    assert orch.recover_youtube_uploads() == [job_id]
+    assert db.get_job(conn, job_id)["checkpoint"]["youtube"]["state"] == "failed"
+    assert attempts["n"] == 3 and sleeps == [30]
+
+
+def test_run_forever_recovers_stuck_youtube_upload_on_start(env, monkeypatch):
+    import threading
+    import time as time_mod
+    from src import orchestrator
+    orch, svc, conn, _ = env
+    monkeypatch.setattr(orchestrator, "_UPLOAD_QUEUE", None)
+    stuck_id = _publish(env)
+    queued_id = db.create_job(conn, "자녀장려금 신청 자격")
+    orch.run_once()
+    req2 = svc.telegram.requests[-1][1]
+    assert orch.handle_decision(decision(queued_id, "publish", req2.nonce)) == "발행했습니다"
+    db.save_checkpoint(conn, stuck_id, "youtube", {"state": "uploading", "post_url": "https://jalcheck.com/post-1/", "at": 1})
+    db.save_checkpoint(conn, queued_id, "youtube", {"state": "queued", "post_url": "https://jalcheck.com/post-2/", "at": 2})
+    svc.telegram.texts.clear()
+    svc.youtube = FakeYouTube()
+
+    stop = threading.Event()
+    svc.telegram.poll_decisions = lambda offset, wait_seconds=25: (stop.wait(0.05), ([], offset))[1]
+    worker = threading.Thread(target=orchestrator.run_forever, args=(svc, stop))
+    worker.start()
+    try:
+        deadline = time_mod.monotonic() + 5.0
+        while time_mod.monotonic() < deadline:
+            s_state = db.get_job(conn, stuck_id)["checkpoint"]["youtube"]["state"]
+            q_state = db.get_job(conn, queued_id)["checkpoint"]["youtube"]["state"]
+            notified = any(f"[작업 {stuck_id}]" in t for t in list(svc.telegram.texts))
+            if s_state == "failed" and q_state == "done" and notified:
+                break
+            time_mod.sleep(0.02)
+    finally:
+        stop.set()
+        worker.join(timeout=5)
+    assert not worker.is_alive()
+    assert db.get_job(conn, stuck_id)["checkpoint"]["youtube"]["state"] == "failed"
+    assert db.get_job(conn, queued_id)["checkpoint"]["youtube"]["state"] == "done"
+    assert len(svc.youtube.calls) == 1                               # 멈춘 작업은 다시 올리지 않음
+    assert any(f"[작업 {stuck_id}] 유튜브 자동 업로드 도중 실행기가 다시 시작됐습니다" in t
+               and orchestrator.CHECK_STUDIO in t for t in svc.telegram.texts)
+
+
+def test_run_forever_youtube_thread_survives_recovery_failure(env, monkeypatch):
+    import threading
+    import time as time_mod
+    from src import orchestrator
+    orch, svc, conn, _ = env
+    monkeypatch.setattr(orchestrator, "_UPLOAD_QUEUE", None)
+    queued_id = _publish(env)
+    db.save_checkpoint(conn, queued_id, "youtube", {"state": "queued", "post_url": "https://jalcheck.com/post-1/", "at": 1})
+    svc.youtube = FakeYouTube()
+    monkeypatch.setattr(orchestrator.Orchestrator, "recover_youtube_uploads",
+                        lambda self: (_ for _ in ()).throw(RuntimeError("정리 실패")))
+
+    stop = threading.Event()
+    svc.telegram.poll_decisions = lambda offset, wait_seconds=25: (stop.wait(0.05), ([], offset))[1]
+    worker = threading.Thread(target=orchestrator.run_forever, args=(svc, stop))
+    worker.start()
+    try:
+        deadline = time_mod.monotonic() + 5.0
+        while time_mod.monotonic() < deadline:
+            if db.get_job(conn, queued_id)["checkpoint"]["youtube"]["state"] == "done":
+                break
+            time_mod.sleep(0.02)
+    finally:
+        stop.set()
+        worker.join(timeout=5)
+    assert not worker.is_alive()
+    assert db.get_job(conn, queued_id)["checkpoint"]["youtube"]["state"] == "done"
+    assert len(svc.youtube.calls) == 1
+
+
 # ── 네이버 클립 자동 업로드 ──────────────────────────────────────────
 class FakeClip:
     def __init__(self, fail=None, mode="semi"):

@@ -833,6 +833,27 @@ class Orchestrator:
         self._notify(f"[작업 {job_id}] 유튜브 쇼츠를 자동으로 올렸습니다: {url}")
         return url
 
+    def recover_youtube_uploads(self) -> list[int]:
+        """'uploading'으로 남은 작업(업로드 도중 실행기가 멈춤)을 실패로 바꾸고 확인을 요청한다.
+        유튜브 업로드는 이 스레드 하나만 하므로, 스레드가 시작할 때 남아 있는 'uploading'은 모두 멈춘 것이다."""
+        fixed = []
+        message = (f"유튜브 자동 업로드 도중 실행기가 다시 시작됐습니다. {CHECK_STUDIO}\n"
+                   "영상·설명은 업로드 안내 메시지에 있습니다.")
+        for job_id, state in db.youtube_states(self.conn).items():
+            if not isinstance(state, dict) or state.get("state") != "uploading":
+                continue
+            saved = False
+            try:
+                db.save_checkpoint(self.conn, job_id, "youtube", {**state, "state": "failed",
+                                                                  "error": message[:300], "at": int(time.time())})
+                saved = True
+            except Exception:  # noqa: BLE001 - 한 건 기록 실패가 나머지 정리를 막지 않게(다음 재시작 때 다시)
+                log.exception("작업 %s번 유튜브 중단 기록 실패", job_id)
+            self._upload_notice(job_id, "유튜브", f"[작업 {job_id}] {message}")
+            if saved:
+                fixed.append(job_id)
+        return fixed
+
     # ---------- 네이버 클립 ----------
     def _queue_clip(self, job_id: int, job: dict[str, Any], mismatch: str | None, post_url: str) -> str:
         """클립 자동 업로드가 켜져 있고 숫자 대조를 통과했으면 올릴 차례로 기록한다. 영상 설명에 붙일 한 줄을 돌려준다.
@@ -919,9 +940,8 @@ class Orchestrator:
         self._clip_notice(job_id, text, result.screenshot)
         return result.state
 
-    def _clip_notice(self, job_id: int, text: str, screenshot: Path | None = None) -> None:
-        """클립 결과 안내. 장부는 이미 끝난 상태라 다시 보낼 기회가 없으니, 화면 전송이 실패하면 글로,
-        그것도 실패하면 잠시 뒤 한 번 더 보낸다."""
+    def _upload_notice(self, job_id: int, label: str, text: str, screenshot: Path | None = None) -> None:
+        """업로드 결과 안내. 장부는 이미 끝난 상태라 다시 보낼 기회가 없으니, 실패하면 재시도하고 예외는 삼킨다."""
         for attempt in range(3):
             try:
                 with _BOTTOM_LOCK:
@@ -931,9 +951,13 @@ class Orchestrator:
                         self.svc.telegram.send_text(text)
                 return
             except Exception:  # noqa: BLE001
-                log.exception("작업 %s번 클립 안내 전송 실패(%s번째)", job_id, attempt + 1)
+                log.exception("작업 %s번 %s 안내 전송 실패(%s번째)", job_id, label, attempt + 1)
                 if attempt == 1:
                     time.sleep(30)
+
+    def _clip_notice(self, job_id: int, text: str, screenshot: Path | None = None) -> None:
+        """클립 결과 안내(화면 전송 실패 시 글로, 그것도 실패하면 잠시 뒤 재시도)."""
+        self._upload_notice(job_id, "클립", text, screenshot)
 
     def recover_clip_uploads(self) -> list[int]:
         """'uploading'으로 남은 작업(업로드 도중 실행기가 멈춤)을 실패로 바꾸고 확인을 요청한다.
@@ -1130,6 +1154,10 @@ def run_forever(services: Services, stop: threading.Event | None = None) -> None
             def youtube_upload() -> None:
                 """유튜브 업로드 전담(수 초~수 분 걸려도 버튼 수신·자동 발행을 막지 않게). 한 번에 하나씩."""
                 orch = Orchestrator(db.connect(settings.db_path), services)
+                try:
+                    orch.recover_youtube_uploads()
+                except Exception:  # noqa: BLE001
+                    log.exception("멈춘 유튜브 업로드 정리 실패")
                 for job in db.list_jobs(orch.conn, status="published", limit=100):   # 재시작 전에 차례를 기다리던 것
                     if ((job.get("checkpoint") or {}).get("youtube") or {}).get("state") == "queued":
                         _UPLOAD_QUEUE.put(job["id"])
