@@ -35,6 +35,14 @@ def _env(name: str, default: str = "") -> str:
     return os.environ.get(name, "").strip() or default
 
 
+def _env_bool(name: str, default: bool) -> bool:
+    """비어 있으면 기본값, 0/false/off/no(대소문자 무관)는 끔, 그 밖은 켬."""
+    raw = _env(name)
+    if not raw:
+        return default
+    return raw.lower() not in ("0", "false", "off", "no")
+
+
 def _env_int(name: str, default: int) -> int:
     raw = _env(name)
     if not raw:
@@ -183,10 +191,10 @@ def load_settings(env_file: Path | None = None) -> Settings:
         gemini_api_key=_env("GEMINI_API_KEY"),
         gemini_model=_env("GEMINI_MODEL", d.gemini_model),
         gemini_second_model=_env("GEMINI_SECOND_MODEL", d.gemini_second_model),
-        gemini_flex=_env("GEMINI_FLEX", "1") not in ("0", "false", "off", "no"),
-        gemini_cache=_env("GEMINI_CACHE", "0") not in ("0", "false", "off", "no", ""),
-        credit_gate=_env("CREDIT_GATE", "1") not in ("0", "false", "off", "no"),
-        decision_shadow=_env("DECISION_SHADOW", "1") not in ("0", "false", "off", "no"),
+        gemini_flex=_env_bool("GEMINI_FLEX", d.gemini_flex),
+        gemini_cache=_env_bool("GEMINI_CACHE", d.gemini_cache),
+        credit_gate=_env_bool("CREDIT_GATE", d.credit_gate),
+        decision_shadow=_env_bool("DECISION_SHADOW", d.decision_shadow),
         decision_api_key=_env("DECISION_API_KEY"),
         gemini_monthly_credit_usd=_env_float("GEMINI_MONTHLY_CREDIT_USD", d.gemini_monthly_credit_usd),
         topic_auto_pause_until=_env_date("TOPIC_AUTO_PAUSE_UNTIL"),
@@ -203,7 +211,7 @@ def load_settings(env_file: Path | None = None) -> Settings:
         gemini_tts_model=_env("GEMINI_TTS_MODEL", d.gemini_tts_model),
         gemini_tts_voice=_env("GEMINI_TTS_VOICE", d.gemini_tts_voice),
         tts_voice=_env("TTS_VOICE", d.tts_voice),
-        audio_check=_env("AUDIO_CHECK", "1").lower() not in ("0", "false", "off", "no"),
+        audio_check=_env_bool("AUDIO_CHECK", d.audio_check),
         web_host=_env("WEB_HOST", d.web_host),
         web_port=_env_int("WEB_PORT", d.web_port),
         data_dir=_env_path("DATA_DIR", d.data_dir),
@@ -211,10 +219,10 @@ def load_settings(env_file: Path | None = None) -> Settings:
         ffprobe_bin=_env_path("FFPROBE_BIN", d.ffprobe_bin),
         fonts_dir=_env_path("FONTS_DIR", d.fonts_dir),
         music_file=_env_path("MUSIC_FILE", d.music_file),
-        youtube_auto_upload=_env("YOUTUBE_AUTO_UPLOAD", "0") not in ("0", "false", "off", "no", ""),
+        youtube_auto_upload=_env_bool("YOUTUBE_AUTO_UPLOAD", d.youtube_auto_upload),
         youtube_category_id=_env("YOUTUBE_CATEGORY_ID"),
-        youtube_ai_label=_env("YOUTUBE_AI_LABEL", "0") not in ("0", "false", "off", "no", ""),
-        clip_auto_upload=_env("CLIP_AUTO_UPLOAD", "0") not in ("0", "false", "off", "no", ""),
+        youtube_ai_label=_env_bool("YOUTUBE_AI_LABEL", d.youtube_ai_label),
+        clip_auto_upload=_env_bool("CLIP_AUTO_UPLOAD", d.clip_auto_upload),
         clip_mode=_env("CLIP_MODE", d.clip_mode),
         clip_category=_env("CLIP_CATEGORY", d.clip_category),
         clip_daily_max=_env_int("CLIP_DAILY_MAX", d.clip_daily_max),

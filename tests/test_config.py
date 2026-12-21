@@ -8,6 +8,8 @@ ENV_NAMES = [
     "PEXELS_API_KEY", "PIXABAY_API_KEY", "NAVER_CLIENT_ID", "NAVER_CLIENT_SECRET", "TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID",
     "GOOGLE_SERVICE_ACCOUNT_FILE", "GOOGLE_SHEET_ID", "TTS_VOICE", "WEB_HOST", "WEB_PORT",
     "DATA_DIR", "FFMPEG_BIN", "FFPROBE_BIN", "FONTS_DIR", "GEMINI_FLEX", "GEMINI_CACHE",
+    "CREDIT_GATE", "DECISION_SHADOW", "AUDIO_CHECK",
+    "YOUTUBE_AUTO_UPLOAD", "YOUTUBE_AI_LABEL", "CLIP_AUTO_UPLOAD",
 ]
 
 
@@ -37,6 +39,43 @@ def test_gemini_flex_default_and_environment_override(tmp_path, monkeypatch):
     assert load_settings(env_file).gemini_flex is True
     monkeypatch.setenv("GEMINI_FLEX", "0")
     assert load_settings(env_file).gemini_flex is False
+
+
+BOOL_SETTINGS = [
+    ("GEMINI_FLEX", "gemini_flex", True),
+    ("GEMINI_CACHE", "gemini_cache", False),
+    ("CREDIT_GATE", "credit_gate", True),
+    ("DECISION_SHADOW", "decision_shadow", True),
+    ("AUDIO_CHECK", "audio_check", True),
+    ("YOUTUBE_AUTO_UPLOAD", "youtube_auto_upload", False),
+    ("YOUTUBE_AI_LABEL", "youtube_ai_label", False),
+    ("CLIP_AUTO_UPLOAD", "clip_auto_upload", False),
+]
+
+
+@pytest.mark.parametrize("env_name,attr,default", BOOL_SETTINGS)
+@pytest.mark.parametrize("raw,expected", [
+    ("False", False),
+    ("OFF", False),
+    ("No", False),
+    ("0", False),
+    ("1", True),
+    ("True", True),
+    ("ON", True),
+    ("", None),
+    (None, None),
+])
+def test_bool_settings_case_insensitive_and_defaults(
+    tmp_path, monkeypatch, env_name, attr, default, raw, expected,
+):
+    """켜고 끄는 8개 설정은 대소문자 무관하게 끄고, 비었거나 없으면 기본값을 쓴다."""
+    env_file = write_env(tmp_path, "")
+    if raw is None:
+        monkeypatch.delenv(env_name, raising=False)
+    else:
+        monkeypatch.setenv(env_name, raw)
+    s = load_settings(env_file)
+    assert getattr(s, attr) is (default if expected is None else expected)
 
 
 def test_blank_values_fall_back_to_defaults(tmp_path):
