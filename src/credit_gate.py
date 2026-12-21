@@ -372,8 +372,11 @@ def check(deps: Deps, now: datetime | None = None) -> str | None:
             log.warning("새 크레딧 알림 전송 실패: %s", exc)
     state = gate.question_due(now)
     if state:
-        deps.telegram.send_credit_question(question_text(state, deps.awaiting(), now), state["nonce"])
-        gate.mark_asked(state["nonce"], now)
+        try:
+            deps.telegram.send_credit_question(question_text(state, deps.awaiting(), now), state["nonce"])
+            gate.mark_asked(state["nonce"], now)
+        except Exception as exc:  # noqa: BLE001 - 다음 확인 때 다시 보냄
+            log.warning("크레딧 바닥 질문 전송 실패: %s", exc)
     if deps.probe and gate.probe_due(now):
         try:
             deps.probe()

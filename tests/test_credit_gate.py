@@ -17,9 +17,10 @@ def bal(remaining: float, batch: str = "dec", started: datetime = DEC, daily: fl
 
 
 class FakeTG:
-    def __init__(self, fail_texts: int = 0):
+    def __init__(self, fail_texts: int = 0, fail_questions: int = 0):
         self.texts, self.questions = [], []
         self.fail_texts = fail_texts
+        self.fail_questions = fail_questions
 
     def send_text(self, text):
         if self.fail_texts:
@@ -29,6 +30,9 @@ class FakeTG:
         return 1
 
     def send_credit_question(self, text, nonce):
+        if self.fail_questions:
+            self.fail_questions -= 1
+            raise RuntimeError("telegram down")
         self.questions.append((text, nonce))
         return 1
 
@@ -204,6 +208,18 @@ def test_probe_error_is_swallowed(tmp_path):
         raise RuntimeError("403 Spend cap")
     d = cg.Deps(gate, 10.0, FakeTG(), awaiting=lambda: 0, probe=boom, fetch=lambda _u: bal(0))
     assert cg.check(d, DEC + timedelta(days=28))
+
+
+def test_question_failure_still_probes_and_retries(tmp_path):
+    gate = cg.CreditGate(tmp_path)
+    probes: list = []
+    near = DEC + timedelta(days=cg.PROBE_FROM_DAYS, hours=1)
+    d = deps(gate, [bal(0)] * 2, probes)
+    d.telegram.fail_questions = 1
+    assert cg.check(d, near)
+    assert len(probes) == 1 and not d.telegram.questions and gate.load()["asked"] is None   # 실패해도 probe 실행·다시 묻기
+    assert cg.check(d, near + timedelta(hours=1))
+    assert len(d.telegram.questions) == 1 and gate.load()["asked"] is not None
 
 
 def test_fetch_failure_keeps_state_and_notifies_once(tmp_path):
