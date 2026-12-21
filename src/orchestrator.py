@@ -964,10 +964,15 @@ class Orchestrator:
         클립 업로드는 이 스레드 하나만 하므로, 스레드가 시작할 때 남아 있는 'uploading'은 모두 멈춘 것이다."""
         fixed = []
         for job_id, state in db.clip_states(self.conn).items():
-            if state.get("state") == "uploading":
+            if not isinstance(state, dict) or state.get("state") != "uploading":
+                continue
+            try:
                 self._end_clip(job_id, state, "failed", "네이버 클립 자동 업로드 도중 실행기가 다시 시작됐습니다. "
                                f"{CHECK_CLIP}\n영상·클립 설명은 업로드 안내 메시지에 있습니다.")
-                fixed.append(job_id)
+            except Exception:  # noqa: BLE001 - 한 건 기록 실패가 나머지 정리를 막지 않게(다음 재시작 때 다시)
+                log.exception("작업 %s번 클립 중단 정리 실패", job_id)
+                continue
+            fixed.append(job_id)
         return fixed
 
     def _end_clip(self, job_id: int, state: dict[str, Any], end: str, message: str) -> str:

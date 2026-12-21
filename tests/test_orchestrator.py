@@ -1564,6 +1564,36 @@ def test_clip_reannounce_shows_state_and_recover_stuck_upload(env):
     assert db.clip_states(conn) == {job_id: db.get_job(conn, job_id)["checkpoint"]["clip"]}
 
 
+def test_recover_clip_uploads_continues_when_one_record_fails(env, monkeypatch):
+    orch, svc, conn, _ = env
+    svc.clip = FakeClip()
+    first = db.create_job(conn, "첫째 클립 멈춤")
+    second = db.create_job(conn, "둘째 클립 멈춤")
+    db.save_checkpoint(conn, first, "clip", {"state": "uploading", "started_at": 1, "at": 1})
+    db.save_checkpoint(conn, second, "clip", {"state": "uploading", "started_at": 2, "at": 2})
+
+    real = db.save_checkpoint
+
+    def flaky(c, jid, stage, data):
+        if jid == first and stage == "clip":
+            raise sqlite3.OperationalError("잠김")
+        return real(c, jid, stage, data)
+
+    monkeypatch.setattr(db, "save_checkpoint", flaky)
+    assert orch.recover_clip_uploads() == [second]               # 기록 실패 건은 목록에서 제외
+    assert db.get_job(conn, first)["checkpoint"]["clip"]["state"] == "uploading"
+    assert db.get_job(conn, second)["checkpoint"]["clip"]["state"] == "failed"
+    assert sum(f"[작업 {first}]" in t for t in svc.telegram.texts) == 1
+    assert sum(f"[작업 {second}]" in t for t in svc.telegram.texts) == 1
+    assert len(svc.telegram.texts) == 2
+    assert svc.clip.calls == []
+
+    monkeypatch.setattr(db, "save_checkpoint", real)
+    assert orch.recover_clip_uploads() == [first]                # 다음 재시작 때 다시 정리
+    assert db.get_job(conn, first)["checkpoint"]["clip"]["state"] == "failed"
+    assert svc.clip.calls == []
+
+
 def test_clip_uploader_stops_chrome_when_tunnel_fails(monkeypatch, tmp_path):
     from src.clip_upload import ClipError, ClipSettings, ClipUploader
     u = ClipUploader(ClipSettings())
