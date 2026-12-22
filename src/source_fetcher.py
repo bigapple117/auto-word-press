@@ -570,6 +570,22 @@ def _host(url: str) -> str:
     return (urlparse(url.strip()).hostname or "").lower()
 
 
+def fetch_source_via_korea(url: str, source_id: str, **kwargs) -> Source:
+    """직접 읽고, 서버에 못 닿으면(ConnectFailedError) 한국 통로(KOREA_PROXY)로 다시 읽는다.
+    통로 설정이 없으면 원래 오류, 통로가 끊겼으면 RelayUnavailableError를 올린다."""
+    try:
+        return fetch_source(url, source_id, **kwargs)
+    except ConnectFailedError as exc:
+        proxy = KOREA_PROXY
+        if not proxy:
+            raise
+        if not relay_ready(proxy):
+            raise RelayUnavailableError(f"한국 통로 연결 안 됨({exc})") from exc
+        src = fetch_source(url, source_id, proxy=proxy, **kwargs)
+        log.info("한국 통로로 읽음: %s", url)
+        return src
+
+
 def fetch_sources(
     urls: list[str],
     max_sources: int | None = None,

@@ -8,12 +8,12 @@
    여러 글이 같은 페이지를 쓰면 글마다 기준을 따로 두고 따로 판정한다(페이지는 한 번만 읽는다).
    처음 보는 페이지·글이 갱신돼 자료가 바뀐 페이지는 '그 글을 쓸 때 본 내용'을 기준으로 삼는다.
    (구글이 대신 읽은 페이지는 읽을 때마다 문장이 달라 비교할 수 없고, 법령 조문은 날짜 점검이 맡는다.)
-2. 가장 오래 안 본 페이지부터 하루 MAX_PER_RUN곳(알림 실패로 다시 시도해도 합쳐서)을 다시 읽어 기준과 줄 단위로 비교한다.
+2. 가장 오래 안 본 페이지부터 하루 MAX_PER_RUN곳(알림 실패로 다시 시도해도 합쳐서)을 다시 읽어(직접 못 닿으면 한국 통로로) 기준과 줄 단위로 비교한다.
    조회수·수정일 같은 사소한 줄과, 길이 제한으로 잘린 끝부분 차이는 버린다.
 3. 바뀐 줄이 있을 때만 Gemini에게 '이 변화가 글 내용(금액·기간·대상·방법)에 영향을 주는가'를 묻는다.
 4. 영향 있음만 하루 한 번 텔레그램으로 모아 알리고, 그 글마다 갱신 작업을 자동 등록한다(auto_refresh가 자동 반영 여부 판정). 비교한 변화는 모두 기록(changes 표, 기준 조정용)하고
    기준을 새 내용으로 바꿔 같은 변화를 다시 알리지 않는다.
-5. 연속 MAX_FAILS번 못 읽은 페이지는 알림에 한 번 적는다(우리 쪽 중계 장애는 세지 않는다).
+5. 연속 MAX_FAILS번 못 읽은 페이지는 알림에 한 번 적는다(한국 통로 장애는 실패로 세지 않고 그 페이지만 건너뛰어 다음 날 다시 먼저 본다).
 
 장부: data/source_watch.sqlite3 (지워지면 다음 날 '글 쓸 때 본 내용' 기준으로 다시 만든다).
 """
@@ -36,7 +36,13 @@ from pydantic import BaseModel, Field, ValidationError
 
 from src import db, freshness, refresh
 from src.freshness import html_to_text
-from src.source_fetcher import DEFAULT_MAX_CHARS, TAB_MARK, RelayUnavailableError, SourceError, fetch_source
+from src.source_fetcher import (
+    DEFAULT_MAX_CHARS,
+    TAB_MARK,
+    RelayUnavailableError,
+    SourceError,
+    fetch_source_via_korea,
+)
 
 log = logging.getLogger(__name__)
 
@@ -87,7 +93,7 @@ class Deps:
     telegram: Any                # send_text(text)
     data_dir: Path
     jobs_conn_factory: Callable[[], sqlite3.Connection]
-    fetch: Callable[[str, str], Any] = fetch_source
+    fetch: Callable[[str, str], Any] = fetch_source_via_korea
     pause: float = PAUSE_SECONDS
     auto_refresh: bool = True    # 영향 있는 글의 갱신 작업 자동 등록(시험에서 끔)
 
@@ -261,8 +267,9 @@ def check_pages(deps: Deps, conn: sqlite3.Connection, limit: int = MAX_PER_RUN) 
         tried += 1
         try:
             new = deps.fetch(url, "S1").text
-        except RelayUnavailableError:
-            raise                      # 우리 쪽 중계 장애: 페이지 탓이 아니므로 실패로 세지 않고 이번 실행을 멈춘다
+        except RelayUnavailableError as exc:
+            log.warning("근거 페이지 건너뜀(한국 통로 장애, %s): %s", url, exc)
+            continue                   # 우리 쪽 중계 장애: 페이지 탓이 아니므로 장부를 바꾸지 않고 나머지 페이지를 계속 본다
         except SourceError as exc:
             conn.execute("UPDATE pages SET last_checked=?, fails=fails+1, last_error=? WHERE url=?",
                          (_now(), str(exc)[:300], url))

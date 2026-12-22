@@ -1,10 +1,19 @@
 import json
+import logging
 from datetime import datetime, timedelta, timezone
 
 import pytest
 
-from src import db, source_watch
-from src.source_fetcher import DEFAULT_MAX_CHARS, RelayUnavailableError, Source, SourceError
+from src import db, source_fetcher, source_watch
+from src.source_fetcher import (
+    DEFAULT_MAX_CHARS,
+    BlockedUrlError,
+    ConnectFailedError,
+    RelayUnavailableError,
+    Source,
+    SourceError,
+    fetch_source_via_korea,
+)
 
 
 class FakeWP:
@@ -330,7 +339,7 @@ def test_diff_lines_ignores_noise_dates_short_lines_order_and_capped_tail():
     assert DEFAULT_MAX_CHARS >= cap
 
 
-def test_check_pages_unchanged_changed_errors_and_oldest_first_limit(env):
+def test_check_pages_unchanged_changed_errors_and_oldest_first_limit(env, caplog):
     deps, conn, fetcher, _ = env
     base_text = "지원 금액은 월 50만 원입니다.\n신청 기간은 5월 1일부터입니다."
     source_watch.sync_pages(conn, {
@@ -391,16 +400,30 @@ def test_check_pages_unchanged_changed_errors_and_oldest_first_limit(env):
     assert "판정 실패" in u1["last_error"]
     assert conn.execute("SELECT COUNT(*) FROM changes").fetchone()[0] == 1
 
-    # 5) RelayUnavailableError -> 예외 전파, fails 증가 안 함
+    # 5) RelayUnavailableError -> 그 페이지만 건너뛰고(장부 필드 유지 + 경고 로그), 뒤 페이지는 계속 확인
     deps.generator.fail = False
-    conn.execute("UPDATE pages SET last_checked = NULL, fails = 1 WHERE url = 'https://a.go.kr/u1'")
+    fetcher.calls.clear()
+    conn.execute(
+        "UPDATE pages SET last_checked = NULL, fails = 1, last_error = '이전 오류', dead_noted = 1 "
+        "WHERE url = 'https://a.go.kr/u1'"
+    )
+    conn.execute("UPDATE pages SET last_checked = '2026-06-01T00:00:00+00:00' WHERE url = 'https://a.go.kr/u2'")
+    conn.execute("UPDATE pages SET last_checked = '2026-06-02T00:00:00+00:00' WHERE url = 'https://a.go.kr/u3'")
     conn.commit()
-    fetcher.pages["https://a.go.kr/u1"] = RelayUnavailableError("중계 한도 초과")
-    with pytest.raises(RelayUnavailableError):
-        source_watch.check_pages(deps, conn, limit=1)
+    fetcher.pages["https://a.go.kr/u1"] = RelayUnavailableError("한국 통로 연결 안 됨")
+    fetcher.pages["https://a.go.kr/u2"] = base_text
+    with caplog.at_level(logging.WARNING, logger="src.source_watch"):
+        assert source_watch.check_pages(deps, conn, limit=2) == (2, 1, 0, 0)
+    assert fetcher.calls == ["https://a.go.kr/u1", "https://a.go.kr/u2"]
     u1 = conn.execute("SELECT * FROM pages WHERE url = 'https://a.go.kr/u1'").fetchone()
     assert u1["fails"] == 1
+    assert u1["last_checked"] is None
+    assert u1["last_error"] == "이전 오류"
+    assert u1["dead_noted"] == 1
     assert u1["baseline"] == new_text
+    u2 = conn.execute("SELECT * FROM pages WHERE url = 'https://a.go.kr/u2'").fetchone()
+    assert u2["last_checked"] != "2026-06-01T00:00:00+00:00"
+    assert any("https://a.go.kr/u1" in r.message for r in caplog.records)
 
 
 def test_notify_sends_only_affecting_once_and_handles_dead_pages_recovery(env):
@@ -590,7 +613,7 @@ def test_run_if_due_respects_run_hour_once_daily_and_max_tries_on_exception(env)
 
     # 다음 날 예외 발생 시 tries 증가 후 MAX_TRIES_PER_DAY(3)에서 멈춤
     next_day = datetime(2026, 6, 2, 5, 0, tzinfo=timezone.utc)
-    fetcher.pages["https://a.go.kr/1"] = RelayUnavailableError("중계 장애")
+    fetcher.pages["https://a.go.kr/1"] = RuntimeError("예기치 않은 장애")
     fetcher.calls.clear()
     for expected_tries in range(1, source_watch.MAX_TRIES_PER_DAY + 1):
         assert source_watch.run_if_due(deps, now=next_day + timedelta(minutes=10 * expected_tries)) is None
@@ -675,3 +698,138 @@ def test_only_tabs_added_is_not_a_change():
     assert not _only_tabs_added(old, "본문 줄1\n새 줄\n\n[탭: 지원금액]\n가 300만원")          # 본문이 바뀜
     assert not _only_tabs_added(old + "\n\n[탭: 지원금액]\nx", old + "\n\n[탭: 지원금액]\ny")   # 이미 탭이 있던 기준
     assert not _only_tabs_added(old, old + "\n추가")
+
+
+def test_deps_default_fetch_uses_fetch_source_via_korea():
+    assert source_watch.Deps.fetch is fetch_source_via_korea
+
+
+def test_fetch_source_via_korea_direct_success_skips_relay(monkeypatch):
+    monkeypatch.setattr(source_fetcher, "KOREA_PROXY", "socks5://127.0.0.1:18081")
+    calls = []
+    ready_calls = []
+
+    def fake_fetch(url, sid, **kwargs):
+        calls.append((url, sid, kwargs))
+        return Source(id=sid, url=url, title="공식", text="직접 읽은 본문")
+
+    monkeypatch.setattr(source_fetcher, "fetch_source", fake_fetch)
+    monkeypatch.setattr(source_fetcher, "relay_ready", lambda proxy=None: ready_calls.append(proxy) or True)
+
+    src = fetch_source_via_korea("https://a.go.kr/1", "S1", max_chars=500)
+    assert src.text == "직접 읽은 본문"
+    assert calls == [("https://a.go.kr/1", "S1", {"max_chars": 500})]
+    assert ready_calls == []
+
+
+def test_fetch_source_via_korea_connect_failed_retries_via_relay(monkeypatch):
+    proxy = "socks5://127.0.0.1:18081"
+    monkeypatch.setattr(source_fetcher, "KOREA_PROXY", proxy)
+    calls = []
+    ready_calls = []
+
+    def fake_fetch(url, sid, **kwargs):
+        calls.append((url, sid, kwargs))
+        if not kwargs.get("proxy"):
+            raise ConnectFailedError("접속 시간 초과")
+        return Source(id=sid, url=url, title="공식", text="한국 통로 본문")
+
+    monkeypatch.setattr(source_fetcher, "fetch_source", fake_fetch)
+    monkeypatch.setattr(source_fetcher, "relay_ready", lambda p=None: ready_calls.append(p) or True)
+
+    src = fetch_source_via_korea("https://a.go.kr/1", "S1", max_chars=800)
+    assert src.text == "한국 통로 본문"
+    assert ready_calls == [proxy]
+    assert calls == [
+        ("https://a.go.kr/1", "S1", {"max_chars": 800}),
+        ("https://a.go.kr/1", "S1", {"proxy": proxy, "max_chars": 800}),
+    ]
+
+
+def test_fetch_source_via_korea_relay_down_raises_relay_unavailable_with_cause(monkeypatch):
+    proxy = "socks5://127.0.0.1:18081"
+    monkeypatch.setattr(source_fetcher, "KOREA_PROXY", proxy)
+    orig = ConnectFailedError("접속 거절")
+    calls = []
+    ready_calls = []
+
+    def fake_fetch(url, sid, **kwargs):
+        calls.append((url, sid, kwargs))
+        raise orig
+
+    monkeypatch.setattr(source_fetcher, "fetch_source", fake_fetch)
+    monkeypatch.setattr(source_fetcher, "relay_ready", lambda p=None: ready_calls.append(p) or False)
+
+    with pytest.raises(RelayUnavailableError) as exc_info:
+        fetch_source_via_korea("https://a.go.kr/1", "S1")
+    assert exc_info.value.__cause__ is orig
+    assert ready_calls == [proxy]
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize("proxy_value", [None, ""])
+def test_fetch_source_via_korea_no_proxy_reraises_original_error(monkeypatch, proxy_value):
+    monkeypatch.setattr(source_fetcher, "KOREA_PROXY", proxy_value)
+    orig = ConnectFailedError("접속 실패")
+    calls = []
+    ready_calls = []
+
+    def fake_fetch(url, sid, **kwargs):
+        calls.append((url, sid, kwargs))
+        raise orig
+
+    monkeypatch.setattr(source_fetcher, "fetch_source", fake_fetch)
+    monkeypatch.setattr(source_fetcher, "relay_ready", lambda p=None: ready_calls.append(p) or True)
+
+    with pytest.raises(ConnectFailedError) as exc_info:
+        fetch_source_via_korea("https://a.go.kr/1", "S1")
+    assert exc_info.value is orig
+    assert ready_calls == []
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize("err", [
+    SourceError("본문이 거의 없습니다(자바스크립트로 그리는 페이지일 수 있음): https://a.go.kr/1"),
+    BlockedUrlError("내부 주소로는 접속하지 않습니다: 127.0.0.1"),
+])
+def test_fetch_source_via_korea_other_errors_skip_relay(monkeypatch, err):
+    monkeypatch.setattr(source_fetcher, "KOREA_PROXY", "socks5://127.0.0.1:18081")
+    calls = []
+    ready_calls = []
+
+    def fake_fetch(url, sid, **kwargs):
+        calls.append((url, sid, kwargs))
+        raise err
+
+    monkeypatch.setattr(source_fetcher, "fetch_source", fake_fetch)
+    monkeypatch.setattr(source_fetcher, "relay_ready", lambda p=None: ready_calls.append(p) or True)
+
+    with pytest.raises(type(err)) as exc_info:
+        fetch_source_via_korea("https://a.go.kr/1", "S1")
+    assert exc_info.value is err
+    assert ready_calls == []
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize("relay_err", [
+    BlockedUrlError("내부 주소로는 접속하지 않습니다: 10.0.0.1"),
+    SourceError("본문이 거의 없습니다: https://a.go.kr/1"),
+])
+def test_fetch_source_via_korea_relay_errors_propagate_without_retry(monkeypatch, relay_err):
+    proxy = "socks5://127.0.0.1:18081"
+    monkeypatch.setattr(source_fetcher, "KOREA_PROXY", proxy)
+    calls = []
+
+    def fake_fetch(url, sid, **kwargs):
+        calls.append((url, sid, kwargs))
+        if not kwargs.get("proxy"):
+            raise ConnectFailedError("직접 접속 실패")
+        raise relay_err
+
+    monkeypatch.setattr(source_fetcher, "fetch_source", fake_fetch)
+    monkeypatch.setattr(source_fetcher, "relay_ready", lambda p=None: True)
+
+    with pytest.raises(type(relay_err)) as exc_info:
+        fetch_source_via_korea("https://a.go.kr/1", "S1")
+    assert exc_info.value is relay_err
+    assert len(calls) == 2
