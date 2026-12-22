@@ -24,8 +24,10 @@ import threading
 import queue
 import time
 from contextlib import contextmanager
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Iterator
+from zoneinfo import ZoneInfo
 
 from src import audio_check, db
 from src.ai_generator import ModelBusyError
@@ -37,7 +39,7 @@ from src import api_pause, auto_refresh, credit_gate, daily_guard, freshness, ne
 from src.daily_guard import DailyGuard
 from src.telegram_notifier import CreditAction, Decision, NextAction, RefreshCommand, StaleAction, TelegramError, TopicAction
 from src.wp_client import WPError
-from src.clip_upload import ClipLoginRequired, pick_next as pick_next_clip
+from src.clip_upload import ClipConnectError, ClipLoginRequired, pick_next as pick_next_clip
 from src.youtube_upload import shorts_url
 from src.youtube_kit import MAX_REPORTED_NUMBERS, build_upload_kit, numbers_missing_from_post
 
@@ -66,6 +68,8 @@ _BOTTOM_LOCK = threading.RLock()
 _UPLOAD_QUEUE: "queue.Queue[int] | None" = None
 UPLOAD_RETRY_SECONDS = 60
 CLIP_CHECK_SECONDS = 60                    # 네이버 클립 올릴 차례 확인 주기
+CLIP_CONNECT_RETRY_SECONDS = 30 * 60       # 에이서 연결 실패 시 다시 시도할 때까지 대기
+KST = ZoneInfo("Asia/Seoul")
 CHECK_CLIP = "클립 크리에이터스 > 콘텐츠에서 초안·클립이 이미 생겼는지 먼저 확인하고, 없을 때만 직접 올려 주세요."
 CHECK_STUDIO = "유튜브 스튜디오에서 이미 올라갔는지 먼저 확인하고, 없을 때만 직접 올려 주세요."
 
@@ -887,8 +891,9 @@ class Orchestrator:
     def finish_clip(self, job_id: int) -> str | None:
         """올릴 차례('queued')인 작업의 쇼츠를 네이버 클립에 올리고 결과를 알린다. 결과 상태를 돌려준다.
         - 올리기 직전 글과 숫자를 다시 대조한다.
-        - 시작 전에 'uploading'을 남기고, 어떤 실패든 자동 재시도하지 않는다(초안이 생겼을 수 있어 중복 방지).
-        - 장부 기록이 실패하면 예외를 그대로 올린다('queued'로 남고 잠시 뒤 다시 판단)."""
+        - 시작 전에 'uploading'을 남긴다. 에이서 연결 실패(ClipConnectError, 네이버 화면을 열기 전)만
+          'queued'로 되돌려 자동 재시도하고, 그 밖의 실패는 자동 재시도하지 않는다(초안이 생겼을 수 있어 중복 방지).
+        - 장부 기록이 실패하면 예외를 그대로 올린다('queued'면 잠시 뒤 다시 판단, 'uploading'이면 재시작 때 정리)."""
         job = db.get_job(self.conn, job_id) or {}
         cp = job.get("checkpoint") or {}
         state = cp.get("clip") or {}
@@ -911,22 +916,51 @@ class Orchestrator:
             return self._end_clip(job_id, state, "skipped", f"올리기 직전 확인에서 {why}. 네이버 클립에 자동으로 올리지 "
                                   "않았습니다. 영상을 확인하고 직접 올려 주세요.")
         started = int(time.time())
+        queued_at = state["at"] if state.get("at") is not None else started
         db.save_checkpoint(self.conn, job_id, "clip", {**state, "state": "uploading", "started_at": started, "at": started})
         state = {**state, "started_at": started}
         shot = job_dir(self.svc.settings, job_id) / "clip_form.png"
         try:
             result = self.svc.clip.upload(video, kit.clip_text, shot)
+        except ClipConnectError as exc:
+            log.warning("작업 %s번 클립: 에이서 연결 실패(%s) — %s분 뒤 재시도",
+                        job_id, exc, CLIP_CONNECT_RETRY_SECONDS // 60)
+            now = int(time.time())
+            today = datetime.fromtimestamp(now, KST).strftime("%Y-%m-%d")
+            need_notice = state.get("connect_noted") != today
+            requeued = {
+                "state": "queued",
+                "post_url": post_url,
+                "at": queued_at,
+                "retry_after": now + CLIP_CONNECT_RETRY_SECONDS,
+                "connect_noted": today,
+            }
+            try:
+                db.save_checkpoint(self.conn, job_id, "clip", requeued)
+            except Exception:  # noqa: BLE001 - uploading으로 남고 재시작 때 recover_clip_uploads가 처리
+                log.exception("작업 %s번 클립 연결 실패 대기열 복귀 기록 실패", job_id)
+                raise
+            if need_notice:
+                detail = str(exc)[:200] or exc.__class__.__name__
+                self._clip_notice(
+                    job_id,
+                    f"[작업 {job_id}] 에이서에 연결이 안 돼 네이버 클립을 아직 못 올렸습니다({detail}).\n"
+                    "네이버에는 아무것도 올라가지 않았습니다. 대기열에 그대로 남아 "
+                    f"{CLIP_CONNECT_RETRY_SECONDS // 60}분 뒤부터 자동으로 다시 시도하니 직접 올리지 마세요.",
+                )
+            return "queued"
         except ClipLoginRequired as exc:
             log.warning("작업 %s번 클립: 로그인 필요(%s)", job_id, exc)
             return self._end_clip(job_id, state, "failed",
                                   "네이버 클립 자동 업로드를 멈췄습니다: 원격 화면에서 로그인 필요. 에이서 원격 화면에서 "
                                   "클립용 크롬(chrome-clip)으로 네이버에 다시 로그인해 주세요. 이 쇼츠는 직접 올려 주세요"
                                   "(영상·클립 설명은 업로드 안내 메시지에 있습니다).")
-        except Exception as exc:  # noqa: BLE001 - 어떤 실패든 다시 올리지 않고 사람에게
+        except Exception as exc:  # noqa: BLE001 - 연결 실패 외에는 다시 올리지 않고 사람에게
             log.warning("작업 %s번 클립 자동 업로드 실패: %s", job_id, exc)
             return self._end_clip(job_id, state, "failed", f"네이버 클립 자동 업로드 실패({str(exc)[:300]}). {CHECK_CLIP}\n"
                                   "영상·클립 설명은 업로드 안내 메시지에 있습니다.")
-        new = {**state, "state": result.state, "draft_url": result.draft_url, "at": int(time.time())}
+        clean = {k: v for k, v in state.items() if k not in ("retry_after", "connect_noted")}
+        new = {**clean, "state": result.state, "draft_url": result.draft_url, "at": int(time.time())}
         try:
             db.save_checkpoint(self.conn, job_id, "clip", new)
         except Exception:  # noqa: BLE001 - 'uploading'으로 남으면 다시 올리지 않음
@@ -978,8 +1012,9 @@ class Orchestrator:
     def _end_clip(self, job_id: int, state: dict[str, Any], end: str, message: str) -> str:
         """자동 업로드를 끝낸 기록(skipped/failed)을 남긴 뒤 안내한다. 기록 실패는 그대로 올린다
         ('queued'면 잠시 뒤 다시 판단, 'uploading'이면 다시 올리지 않음)."""
+        clean = {k: v for k, v in state.items() if k not in ("retry_after", "connect_noted")}
         try:
-            db.save_checkpoint(self.conn, job_id, "clip", {**state, "state": end, "reason": message[:300],
+            db.save_checkpoint(self.conn, job_id, "clip", {**clean, "state": end, "reason": message[:300],
                                                            "at": int(time.time())})
         except Exception:  # noqa: BLE001
             log.exception("작업 %s번 클립 기록 실패", job_id)

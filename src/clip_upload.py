@@ -10,7 +10,8 @@
 안전 원칙(사용자 결정 2026-12-09, 주 계정이라 계정 제한 위험을 줄임):
 - 하루 최대 CLIP_DAILY_MAX편, CLIP_MIN_GAP_HOURS시간 간격(orchestrator가 지킴).
 - 로그아웃·자동입력 방지 화면이면 멈추고 '원격 화면에서 로그인 필요' 알림(ClipLoginRequired).
-- 실패하면 자동 재시도 없이 직접 올리기 안내(중복 방지, 장부는 orchestrator).
+- 에이서 연결 실패(네이버 화면을 열기 전, ClipConnectError)만 대기열에 남겨 자동 재시도하고,
+  그 밖의 실패는 자동 재시도 없이 직접 올리기 안내(중복 방지, 장부는 orchestrator).
 - CLIP_MODE=semi(기본): 설명·카테고리·AI 표시까지 채운 초안만 만들고 [등록] 직전에 멈춰 화면을 보낸다.
   full: [등록]까지 누른다. 처음 몇 편을 semi로 확인한 뒤에만 full로 바꾼다.
 """
@@ -43,6 +44,10 @@ SUBMIT_WAIT = 90                  # [등록] 뒤 초안 화면을 벗어날 때�
 
 class ClipError(Exception):
     """업로드 실패(직접 올리기 안내로 넘어감)."""
+
+
+class ClipConnectError(ClipError):
+    """에이서 연결 실패(네이버 화면을 열기 전): 실패로 끝내지 않고 대기열에 남겨 자동 재시도."""
 
 
 class ClipLoginRequired(ClipError):
@@ -112,12 +117,20 @@ class ClipUploader:
     def start_chrome(self) -> None:
         s = self.settings
         # 클립 크롬이 꺼져 있는데 조종 포트를 다른 크롬이 쓰고 있으면, 그 크롬에 붙어 '로그인 필요'로 오판한다(12-11).
-        r = self._ssh(f"if ! systemctl --user is-active -q {s.service} && ss -Hltn 'sport = :{s.remote_port}' | grep -q .; "
-                      f"then echo PORT_BUSY; exit 3; fi; systemctl --user start {s.service}")
-        if "PORT_BUSY" in r.stdout:
+        try:
+            r = self._ssh(f"if ! systemctl --user is-active -q {s.service} && ss -Hltn 'sport = :{s.remote_port}' | grep -q .; "
+                          f"then echo PORT_BUSY; exit 3; fi; systemctl --user start {s.service}")
+        except subprocess.TimeoutExpired as exc:
+            raise ClipConnectError(f"에이서 SSH 연결 시간 초과({exc.timeout}초)") from exc
+        stdout = r.stdout or ""
+        stderr = r.stderr or ""
+        if "PORT_BUSY" in stdout:
             raise ClipError(f"에이서 {s.remote_port} 포트를 다른 프로그램(다른 크롬)이 쓰고 있어 클립 크롬에 붙을 수 없습니다.")
+        if r.returncode == 255:
+            detail = (stderr or stdout).strip()[:200]
+            raise ClipConnectError(f"에이서 SSH 연결 실패: {detail or '종료 코드 255'}")
         if r.returncode != 0:
-            raise ClipError(f"에이서 크롬을 켜지 못했습니다: {(r.stderr or r.stdout).strip()[:200]}")
+            raise ClipError(f"에이서 크롬을 켜지 못했습니다: {(stderr or stdout).strip()[:200]}")
 
     def stop_chrome(self) -> None:
         try:
@@ -153,7 +166,7 @@ class ClipUploader:
             except Exception as exc:  # noqa: BLE001 - 크롬이 아직 뜨는 중
                 last = str(exc)
                 time.sleep(3)
-        raise ClipError(f"에이서 크롬 조종 포트에 붙지 못했습니다({last[:120]}).")
+        raise ClipConnectError(f"에이서 크롬 조종 포트에 붙지 못했습니다({last[:120]}).")
 
     # ----- 올리기 -----
     def upload(self, video: Path, description: str, shot_path: Path) -> ClipResult:
@@ -168,11 +181,16 @@ class ClipUploader:
             self.wait_cdp()
             from playwright.sync_api import sync_playwright
             with sync_playwright() as pw:
-                browser = pw.chromium.connect_over_cdp(f"http://127.0.0.1:{self.settings.local_port}", timeout=60_000)
+                try:
+                    browser = pw.chromium.connect_over_cdp(f"http://127.0.0.1:{self.settings.local_port}", timeout=60_000)
+                except Exception as exc:  # noqa: BLE001 - 네이버 화면을 열기 전 연결 실패
+                    raise ClipConnectError(f"에이서 크롬 조종 연결 실패: {str(exc)[:200]}") from exc
                 ctx = browser.contexts[0] if browser.contexts else browser.new_context()
                 page = ctx.new_page()
                 try:
                     return self._fill(page, video, description[:MAX_DESCRIPTION], shot_path)
+                except ClipConnectError as exc:  # noqa: BLE001 - 화면을 연 뒤에는 연결 오류로 재시도하지 않음
+                    raise ClipError(str(exc)) from exc
                 finally:
                     try:
                         page.close()
@@ -180,12 +198,18 @@ class ClipUploader:
                         pass
         finally:
             if tunnel is not None:
-                tunnel.terminate()
                 try:
-                    tunnel.wait(timeout=10)
-                except subprocess.TimeoutExpired:
-                    tunnel.kill()
-            self.stop_chrome()
+                    tunnel.terminate()
+                    try:
+                        tunnel.wait(timeout=10)
+                    except subprocess.TimeoutExpired:
+                        tunnel.kill()
+                except Exception as exc:  # noqa: BLE001 - 정리 실패가 원래 오류를 덮지 않게
+                    log.warning("에이서 클립 터널 종료 실패: %s", exc)
+            try:
+                self.stop_chrome()
+            except Exception as exc:  # noqa: BLE001 - 정리 실패가 원래 오류를 덮지 않게
+                log.warning("에이서 클립 크롬 끄기 실패: %s", exc)
 
     def _check_login(self, page: Any) -> None:
         try:
@@ -319,7 +343,7 @@ def daily_slots(day: date, count: int, min_gap_seconds: float, tz) -> list[datet
 
 def pick_next(states: dict[int, dict[str, Any]], now: float, daily_max: int, min_gap_seconds: float,
               tz: Any = None) -> int | None:
-    """올릴 차례인 작업 번호(가장 오래 기다린 것). 시간대·하루 횟수·간격에 걸리면 None.
+    """올릴 차례인 작업 번호(가장 오래 기다린 것). 시간대·하루 횟수·간격·연결 재시도 대기에 걸리면 None.
     states: 작업 번호 → checkpoint['clip']."""
     from zoneinfo import ZoneInfo
     tz = tz or ZoneInfo("Asia/Seoul")
@@ -335,5 +359,8 @@ def pick_next(states: dict[int, dict[str, Any]], now: float, daily_max: int, min
     slots = daily_slots(here.date(), daily_max, min_gap_seconds, tz)
     if here < slots[len(today)]:
         return None
-    queued = [(float(s.get("at") or 0), job_id) for job_id, s in states.items() if s.get("state") == "queued"]
+    queued_states = [(job_id, s) for job_id, s in states.items() if s.get("state") == "queued"]
+    if any(s.get("retry_after") is not None and float(s["retry_after"]) > now for _, s in queued_states):
+        return None
+    queued = [(float(s.get("at") or 0), job_id) for job_id, s in queued_states]
     return min(queued)[1] if queued else None

@@ -1595,7 +1595,7 @@ def test_recover_clip_uploads_continues_when_one_record_fails(env, monkeypatch):
 
 
 def test_clip_uploader_stops_chrome_when_tunnel_fails(monkeypatch, tmp_path):
-    from src.clip_upload import ClipError, ClipSettings, ClipUploader
+    from src.clip_upload import ClipConnectError, ClipError, ClipSettings, ClipUploader
     u = ClipUploader(ClipSettings())
     log = []
     monkeypatch.setattr(u, "start_chrome", lambda: log.append("start"))
@@ -1603,6 +1603,418 @@ def test_clip_uploader_stops_chrome_when_tunnel_fails(monkeypatch, tmp_path):
     monkeypatch.setattr(u, "open_tunnel", lambda: (_ for _ in ()).throw(ClipError("포트 사용 중")))
     video = tmp_path / "v.mp4"
     video.write_bytes(b"x")
-    with pytest.raises(ClipError):
+    with pytest.raises(ClipError) as exc:
         u.upload(video, "설명", tmp_path / "s.png")
+    assert not isinstance(exc.value, ClipConnectError)
     assert log == ["start", "stop"]
+
+
+def _install_fake_playwright(monkeypatch, *, connect_error=None, new_page_error=None, page=None):
+    """실제 Playwright/네트워크 없이 sync_playwright()를 흉내 낸다."""
+    import sys
+    import types
+    from contextlib import contextmanager
+
+    class FakePage:
+        url = "https://clipcreators.naver.com/web/upload"
+        closed = False
+
+        def close(self):
+            self.closed = True
+
+    class FakeContext:
+        def new_page(self):
+            if new_page_error:
+                raise new_page_error
+            return page or FakePage()
+
+    class FakeBrowser:
+        contexts = [FakeContext()]
+
+    class FakeChromium:
+        def connect_over_cdp(self, url, timeout=60_000):
+            if connect_error:
+                raise connect_error
+            return FakeBrowser()
+
+    class FakePW:
+        chromium = FakeChromium()
+
+    @contextmanager
+    def sync_playwright():
+        yield FakePW()
+
+    pw_pkg = types.ModuleType("playwright")
+    pw_sync = types.ModuleType("playwright.sync_api")
+    pw_sync.sync_playwright = sync_playwright
+    pw_pkg.sync_api = pw_sync
+    monkeypatch.setitem(sys.modules, "playwright", pw_pkg)
+    monkeypatch.setitem(sys.modules, "playwright.sync_api", pw_sync)
+
+
+def test_clip_error_classification_start_chrome_tunnel_wait_cdp(monkeypatch):
+    import subprocess
+    import urllib.request
+    import src.clip_upload as cu
+
+    u = cu.ClipUploader(cu.ClipSettings())
+    assert issubclass(cu.ClipConnectError, cu.ClipError)
+
+    # 1) ssh 종료 코드 255 -> ClipConnectError
+    monkeypatch.setattr(u, "_ssh", lambda cmd, timeout=40: subprocess.CompletedProcess(
+        ["ssh"], 255, stdout="", stderr="ssh: connect to host acer port 22: No route to host"))
+    with pytest.raises(cu.ClipConnectError):
+        u.start_chrome()
+
+    # 2) ssh TimeoutExpired -> ClipConnectError
+    def _timeout(cmd, timeout=40):
+        raise subprocess.TimeoutExpired(cmd="ssh", timeout=timeout)
+    monkeypatch.setattr(u, "_ssh", _timeout)
+    with pytest.raises(cu.ClipConnectError):
+        u.start_chrome()
+
+    # 3) PORT_BUSY -> 기존 ClipError (ClipConnectError 아님)
+    monkeypatch.setattr(u, "_ssh", lambda cmd, timeout=40: subprocess.CompletedProcess(
+        ["ssh"], 3, stdout="PORT_BUSY\n", stderr=""))
+    with pytest.raises(cu.ClipError) as exc:
+        u.start_chrome()
+    assert not isinstance(exc.value, cu.ClipConnectError)
+
+    # 4) 255가 아닌 systemctl 실패 -> 기존 ClipError (ClipConnectError 아님)
+    monkeypatch.setattr(u, "_ssh", lambda cmd, timeout=40: subprocess.CompletedProcess(
+        ["ssh"], 1, stdout="", stderr="Failed to start chrome-clip.service"))
+    with pytest.raises(cu.ClipError) as exc:
+        u.start_chrome()
+    assert not isinstance(exc.value, cu.ClipConnectError)
+
+    # 5) open_tunnel 실패 -> 기존 ClipError (ClipConnectError 아님)
+    monkeypatch.setattr(u, "_port_free", lambda: False)
+    with pytest.raises(cu.ClipError) as exc:
+        u.open_tunnel()
+    assert not isinstance(exc.value, cu.ClipConnectError)
+
+    # 6) wait_cdp 시간 초과 -> ClipConnectError (실제 네트워크·sleep 없음)
+    ticks = iter([1000.0, 1001.0, 2000.0])
+    monkeypatch.setattr(cu.time, "time", lambda: next(ticks))
+    monkeypatch.setattr(cu.time, "sleep", lambda s: None)
+    monkeypatch.setattr(urllib.request, "urlopen", lambda *a, **k: (_ for _ in ()).throw(OSError("refused")))
+    with pytest.raises(cu.ClipConnectError):
+        u.wait_cdp()
+
+
+def test_clip_upload_cdp_new_page_fill_and_cleanup_error_isolation(monkeypatch, tmp_path):
+    from src.clip_upload import ClipConnectError, ClipError, ClipLoginRequired, ClipSettings, ClipUploader
+
+    video = tmp_path / "v.mp4"
+    video.write_bytes(b"mp4")
+    shot = tmp_path / "s.png"
+
+    class FakeTunnel:
+        def __init__(self, fail_terminate=False):
+            self.terminated = False
+            self.fail_terminate = fail_terminate
+
+        def terminate(self):
+            self.terminated = True
+            if self.fail_terminate:
+                raise OSError("tunnel terminate error")
+
+        def wait(self, timeout=10):
+            return 0
+
+        def kill(self):
+            pass
+
+    def make_uploader(tunnel=None, fail_stop=False):
+        u = ClipUploader(ClipSettings())
+        t = tunnel or FakeTunnel()
+        monkeypatch.setattr(u, "start_chrome", lambda: None)
+        monkeypatch.setattr(u, "open_tunnel", lambda: t)
+        monkeypatch.setattr(u, "wait_cdp", lambda: None)
+        if fail_stop:
+            monkeypatch.setattr(u, "stop_chrome", lambda: (_ for _ in ()).throw(RuntimeError("stop failed")))
+        else:
+            monkeypatch.setattr(u, "stop_chrome", lambda: None)
+        return u, t
+
+    # connect_over_cdp 실패 -> ClipConnectError, 정리 오류가 원래 오류를 덮지 않음
+    _install_fake_playwright(monkeypatch, connect_error=RuntimeError("ECONNREFUSED"))
+    u, t = make_uploader(FakeTunnel(fail_terminate=True), fail_stop=True)
+    with pytest.raises(ClipConnectError, match="ECONNREFUSED"):
+        u.upload(video, "설명", shot)
+    assert t.terminated
+
+    # ctx.new_page() 실패 -> ClipConnectError가 아님
+    _install_fake_playwright(monkeypatch, new_page_error=RuntimeError("target closed"))
+    u, _ = make_uploader()
+    with pytest.raises(RuntimeError, match="target closed") as exc:
+        u.upload(video, "설명", shot)
+    assert not isinstance(exc.value, ClipConnectError)
+
+    # _fill 실패(일반 ClipError) -> ClipConnectError가 아님
+    _install_fake_playwright(monkeypatch)
+    u, _ = make_uploader()
+    monkeypatch.setattr(u, "_fill", lambda *a: (_ for _ in ()).throw(ClipError("업로드 화면 오류")))
+    with pytest.raises(ClipError) as exc:
+        u.upload(video, "설명", shot)
+    assert not isinstance(exc.value, ClipConnectError)
+
+    # _fill에서 혹시 ClipConnectError가 올라와도 절대 ClipConnectError로 내보내지 않음
+    u, _ = make_uploader()
+    monkeypatch.setattr(u, "_fill", lambda *a: (_ for _ in ()).throw(ClipConnectError("중간 끊김")))
+    with pytest.raises(ClipError, match="중간 끊김") as exc:
+        u.upload(video, "설명", shot)
+    assert not isinstance(exc.value, ClipConnectError)
+
+    # _fill에서 ClipLoginRequired -> 그대로 ClipLoginRequired
+    u, _ = make_uploader()
+    monkeypatch.setattr(u, "_fill", lambda *a: (_ for _ in ()).throw(ClipLoginRequired("로그인 필요")))
+    with pytest.raises(ClipLoginRequired):
+        u.upload(video, "설명", shot)
+
+
+def test_clip_new_page_and_fill_failure_stay_failed_without_retry(env, monkeypatch):
+    from src.clip_upload import ClipError, ClipSettings, ClipUploader
+
+    orch, svc, conn, _ = env
+    u = ClipUploader(ClipSettings())
+    monkeypatch.setattr(u, "start_chrome", lambda: None)
+    monkeypatch.setattr(u, "open_tunnel", lambda: type("T", (), {"terminate": lambda s: None, "wait": lambda s, timeout=10: 0})())
+    monkeypatch.setattr(u, "wait_cdp", lambda: None)
+    monkeypatch.setattr(u, "stop_chrome", lambda: None)
+    svc.clip = u
+
+    # 1) new_page 실패 -> failed, 재시도 없음
+    _install_fake_playwright(monkeypatch, new_page_error=RuntimeError("new_page failed"))
+    j1 = _publish(env)
+    svc.telegram.texts.clear()
+    assert orch.finish_clip(j1) == "failed"
+    assert db.get_job(conn, j1)["checkpoint"]["clip"]["state"] == "failed"
+    assert orch.finish_clip(j1) is None
+
+    # 2) _fill 실패 -> failed, 재시도 없음
+    _install_fake_playwright(monkeypatch)
+    monkeypatch.setattr(u, "_fill", lambda *a: (_ for _ in ()).throw(ClipError("폼 오류")))
+    svc.telegram.requests.clear()
+    j2 = _publish(env)
+    svc.telegram.texts.clear()
+    assert orch.finish_clip(j2) == "failed"
+    assert db.get_job(conn, j2)["checkpoint"]["clip"]["state"] == "failed"
+    assert orch.finish_clip(j2) is None
+    assert orch.next_clip_job() is None
+
+
+def test_clip_port_busy_stays_failed_without_retry(env, monkeypatch):
+    import subprocess
+    from src.clip_upload import ClipSettings, ClipUploader
+
+    orch, svc, conn, _ = env
+    u = ClipUploader(ClipSettings())
+    monkeypatch.setattr(u, "_ssh", lambda cmd, timeout=40: subprocess.CompletedProcess(
+        ["ssh"], 3, stdout="PORT_BUSY\n", stderr=""))
+    monkeypatch.setattr(u, "stop_chrome", lambda: None)
+    svc.clip = u
+
+    job_id = _publish(env)
+    svc.telegram.texts.clear()
+    assert orch.finish_clip(job_id) == "failed"
+    clip = db.get_job(conn, job_id)["checkpoint"]["clip"]
+    assert clip["state"] == "failed"
+    assert "retry_after" not in clip and "connect_noted" not in clip
+    assert orch.finish_clip(job_id) is None
+
+
+def test_clip_connect_error_requeues_preserves_order_quota_and_30min_backoff(env, monkeypatch):
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    import src.orchestrator as orch_mod
+    from src.clip_upload import ClipConnectError, daily_slots
+
+    kst = ZoneInfo("Asia/Seoul")
+    orch, svc, conn, _ = env
+    svc.settings = Settings(
+        **{**svc.settings.__dict__, "clip_daily_max": 1, "clip_min_gap_hours": 4.0},
+    )
+    svc.clip = FakeClip(fail=ClipConnectError("에이서 SSH 연결 실패: No route to host"))
+
+    slot = daily_slots(datetime(2026, 12, 22).date(), 1, 4 * 3600, kst)[0].timestamp()
+    t_first_q = int(slot - 7200)
+    t_second_q = int(slot - 3600)
+    t_try = int(slot + 60)
+
+    monkeypatch.setattr(orch_mod.time, "time", lambda: t_first_q)
+    first = _publish(env)
+    svc.telegram.requests.clear()
+    monkeypatch.setattr(orch_mod.time, "time", lambda: t_second_q)
+    second = _publish(env)
+    first_post_url = db.get_job(conn, first)["checkpoint"]["clip"]["post_url"]
+    svc.telegram.texts.clear()
+
+    # 첫 번째 작업이 연결 실패 -> queued 유지, at·post_url 보존, started_at 제거, retry_after=+30분
+    monkeypatch.setattr(orch_mod.time, "time", lambda: t_try)
+    assert orch.finish_clip(first) == "queued"
+    clip = db.get_job(conn, first)["checkpoint"]["clip"]
+    assert clip["state"] == "queued"
+    assert clip["post_url"] == first_post_url
+    assert clip["at"] == t_first_q                      # uploading 저장의 started로 덮어쓰지 않음
+    assert "started_at" not in clip                     # 하루 횟수·간격에 안 셈
+    assert clip["retry_after"] == t_try + orch_mod.CLIP_CONNECT_RETRY_SECONDS
+    assert clip["connect_noted"] == "2026-12-22"
+
+    # 안내 문구 확인
+    assert len(svc.telegram.texts) == 1
+    msg = svc.telegram.texts[0]
+    assert "에이서에 연결이 안 돼" in msg and "아무것도 올라가지 않았" in msg
+    assert "직접 올리지 마세요" in msg and "No route to host" in msg
+
+    # 30분 동안은 같은 에이서를 쓰는 다른 클립(second)도 기다림
+    assert orch.next_clip_job(t_try + orch_mod.CLIP_CONNECT_RETRY_SECONDS - 1) is None
+    # 30분 뒤에는 하루 횟수(daily_max=1)·간격(4시간)을 쓰지 않았고, 대기 순서(first < second)도 유지됨
+    assert orch.next_clip_job(t_try + orch_mod.CLIP_CONNECT_RETRY_SECONDS) == first
+
+
+def test_clip_connect_error_notifies_once_per_kst_day_and_again_next_day(env, monkeypatch):
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    import src.orchestrator as orch_mod
+    from src.clip_upload import ClipConnectError
+
+    kst = ZoneInfo("Asia/Seoul")
+    orch, svc, conn, _ = env
+    svc.clip = FakeClip(fail=ClipConnectError("에이서 SSH 연결 시간 초과"))
+
+    t0 = int(datetime(2026, 12, 22, 10, 0, tzinfo=kst).timestamp())
+    monkeypatch.setattr(orch_mod.time, "time", lambda: t0 - 600)
+    job_id = _publish(env)
+    orig_at = db.get_job(conn, job_id)["checkpoint"]["clip"]["at"]
+    svc.telegram.texts.clear()
+
+    # 12-22 첫 실패 -> 알림 1회
+    monkeypatch.setattr(orch_mod.time, "time", lambda: t0)
+    assert orch.finish_clip(job_id) == "queued"
+    assert len(svc.telegram.texts) == 1
+    assert db.get_job(conn, job_id)["checkpoint"]["clip"]["connect_noted"] == "2026-12-22"
+
+    # 같은 한국 날짜(12-22 23:30 KST) 재실패 -> 추가 알림 없음, connect_noted·at 유지
+    t_same = int(datetime(2026, 12, 22, 23, 30, tzinfo=kst).timestamp())
+    monkeypatch.setattr(orch_mod.time, "time", lambda: t_same)
+    assert orch.finish_clip(job_id) == "queued"
+    assert len(svc.telegram.texts) == 1
+    clip = db.get_job(conn, job_id)["checkpoint"]["clip"]
+    assert clip["connect_noted"] == "2026-12-22"
+    assert clip["at"] == orig_at
+    assert clip["retry_after"] == t_same + orch_mod.CLIP_CONNECT_RETRY_SECONDS
+
+    # 다음 한국 날짜(12-23 00:05 KST, UTC 기준으론 아직 12-22) 재실패 -> 그날 1회 다시 알림
+    t_next = int(datetime(2026, 12, 23, 0, 5, tzinfo=kst).timestamp())
+    monkeypatch.setattr(orch_mod.time, "time", lambda: t_next)
+    assert orch.finish_clip(job_id) == "queued"
+    assert len(svc.telegram.texts) == 2
+    assert db.get_job(conn, job_id)["checkpoint"]["clip"]["connect_noted"] == "2026-12-23"
+
+    # 같은 날(12-23 10:00 KST) 또 실패 -> 추가 알림 없음
+    t_next_later = int(datetime(2026, 12, 23, 10, 0, tzinfo=kst).timestamp())
+    monkeypatch.setattr(orch_mod.time, "time", lambda: t_next_later)
+    assert orch.finish_clip(job_id) == "queued"
+    assert len(svc.telegram.texts) == 2
+
+
+def test_clip_connect_error_save_failure_sends_no_notice_and_leaves_uploading(env, monkeypatch):
+    from src.clip_upload import ClipConnectError
+
+    orch, svc, conn, _ = env
+    svc.clip = FakeClip(fail=ClipConnectError("연결 불가"))
+    job_id = _publish(env)
+    svc.telegram.texts.clear()
+
+    real_save = db.save_checkpoint
+
+    def fail_on_requeue(c, jid, stage, data):
+        if jid == job_id and stage == "clip" and data.get("state") == "queued":
+            raise sqlite3.OperationalError("database is locked")
+        return real_save(c, jid, stage, data)
+
+    monkeypatch.setattr(db, "save_checkpoint", fail_on_requeue)
+    with pytest.raises(sqlite3.OperationalError):
+        orch.finish_clip(job_id)
+    assert svc.telegram.texts == []                              # 저장 실패 시 안내 안 보냄
+    assert db.get_job(conn, job_id)["checkpoint"]["clip"]["state"] == "uploading"
+
+    # 재시작 때 기존 recover_clip_uploads가 정리
+    monkeypatch.setattr(db, "save_checkpoint", real_save)
+    assert orch.recover_clip_uploads() == [job_id]
+    assert db.get_job(conn, job_id)["checkpoint"]["clip"]["state"] == "failed"
+
+
+def test_clip_retry_cleans_retry_fields_on_success_failed_and_skipped(env):
+    from src.clip_upload import ClipConnectError, ClipError
+
+    orch, svc, conn, _ = env
+
+    # 1) 연결 실패 후 재시도 성공 -> retry_after·connect_noted 제거
+    svc.clip = FakeClip(fail=ClipConnectError("일시 단절"))
+    j_ok = _publish(env)
+    assert orch.finish_clip(j_ok) == "queued"
+    assert "retry_after" in db.get_job(conn, j_ok)["checkpoint"]["clip"]
+    svc.clip.fail = None
+    assert orch.finish_clip(j_ok) == "drafted"
+    clip_ok = db.get_job(conn, j_ok)["checkpoint"]["clip"]
+    assert clip_ok["state"] == "drafted" and clip_ok["started_at"]
+    assert "retry_after" not in clip_ok and "connect_noted" not in clip_ok
+
+    # 2) 연결 실패 후 재시도에서 일반 실패(failed) -> retry_after·connect_noted 제거
+    svc.clip = FakeClip(fail=ClipConnectError("일시 단절"))
+    svc.telegram.requests.clear()
+    j_fail = _publish(env)
+    assert orch.finish_clip(j_fail) == "queued"
+    svc.clip.fail = ClipError("초안 실패")
+    assert orch.finish_clip(j_fail) == "failed"
+    clip_fail = db.get_job(conn, j_fail)["checkpoint"]["clip"]
+    assert clip_fail["state"] == "failed"
+    assert "retry_after" not in clip_fail and "connect_noted" not in clip_fail
+
+    # 3) 연결 실패 후 재시도 직전 숫자 불일치(skipped) -> retry_after·connect_noted 제거
+    svc.clip = FakeClip(fail=ClipConnectError("일시 단절"))
+    svc.telegram.requests.clear()
+    j_skip = _publish(env)
+    assert orch.finish_clip(j_skip) == "queued"
+    svc.wp.edited = {db.get_job(conn, j_skip)["post_id"]: "<p>고친 본문</p>"}
+    assert orch.finish_clip(j_skip) == "skipped"
+    clip_skip = db.get_job(conn, j_skip)["checkpoint"]["clip"]
+    assert clip_skip["state"] == "skipped"
+    assert "retry_after" not in clip_skip and "connect_noted" not in clip_skip
+
+    # 4) 연결 실패 후 재시도 중 중단(uploading) 복구 -> retry_after·connect_noted 제거
+    svc.clip = FakeClip(fail=ClipConnectError("일시 단절"))
+    svc.telegram.requests.clear()
+    j_rec = _publish(env)
+    assert orch.finish_clip(j_rec) == "queued"
+    prev = db.get_job(conn, j_rec)["checkpoint"]["clip"]
+    db.save_checkpoint(conn, j_rec, "clip", {**prev, "state": "uploading", "started_at": 123, "at": 123})
+    assert orch.recover_clip_uploads() == [j_rec]
+    clip_rec = db.get_job(conn, j_rec)["checkpoint"]["clip"]
+    assert clip_rec["state"] == "failed"
+    assert "retry_after" not in clip_rec and "connect_noted" not in clip_rec
+
+
+def test_pick_next_clip_waits_for_any_queued_retry_after():
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    from src.clip_upload import daily_slots, pick_next
+
+    kst = ZoneInfo("Asia/Seoul")
+    gap = 4 * 3600
+    first = daily_slots(datetime(2026, 12, 9).date(), 2, gap, kst)[0].timestamp()
+    states = {
+        1: {"state": "queued", "at": first - 1000, "retry_after": first + 1800},
+        2: {"state": "queued", "at": first - 500},
+    }
+    assert pick_next(states, first, 2, gap) is None
+    assert pick_next(states, first + 1799, 2, gap) is None
+    assert pick_next(states, first + 1800, 2, gap) == 1
+    # failed에 남아 있는 retry_after(방어)는 queued 대기에 영향 없음
+    only_failed = {
+        1: {"state": "failed", "started_at": first - 86400, "retry_after": first + 1800},
+        2: {"state": "queued", "at": first - 500},
+    }
+    assert pick_next(only_failed, first, 2, gap) == 2
