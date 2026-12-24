@@ -59,24 +59,39 @@ class SearchConsole:
             offset += row_limit
 
 
+def _combine(rows: list[dict]) -> tuple[int, int, float]:
+    """같은 글의 여러 주소 줄을 (클릭, 노출, 평균 순위) 하나로 합친다.
+
+    '#목차' 주소의 노출은 글 주소와 같은 검색 결과에 함께 뜬 것이라 더하면 두 번 센다.
+    클릭은 한 주소에만 적히므로 모두 더한다. '#' 줄만 있으면 노출이 가장 많은 줄을 쓴다.
+    """
+    clicks = sum(int(r["clicks"]) for r in rows)
+    main = ([r for r in rows if "#" not in r["keys"][0]]
+            or [max(rows, key=lambda r: r["impressions"])])
+    impressions = sum(int(r["impressions"]) for r in main)
+    weighted = sum(r["impressions"] * float(r.get("position", 0)) for r in main)
+    return clicks, impressions, weighted / impressions if impressions else 0.0
+
+
 def merge_stats(posts: list[dict], page_rows: list[dict], query_rows: list[dict],
                 top_queries: int = 3) -> list[PageStat]:
     """발행 글 목록(url·title·published)에 서치 콘솔 숫자를 붙인다. 노출 없는 글도 0으로 남긴다."""
     norm = lambda u: u.split("#")[0].split("?")[0].rstrip("/") + "/"  # noqa: E731
     stats = {norm(p["url"]): PageStat(norm(p["url"]), p.get("title", ""), p.get("published", ""))
              for p in posts}
+    pages: dict[str, list[dict]] = {}
     for row in page_rows:
-        s = stats.get(norm(row["keys"][0]))
-        if s:
-            s.clicks, s.impressions = int(row["clicks"]), int(row["impressions"])
-            s.position = float(row.get("position", 0))
-    by_page: dict[str, list[tuple[str, int, int]]] = {}
+        pages.setdefault(norm(row["keys"][0]), []).append(row)
+    by_query: dict[str, dict[str, list[dict]]] = {}
     for row in query_rows:
         page, q = row["keys"]
-        by_page.setdefault(norm(page), []).append((q, int(row["impressions"]), int(row["clicks"])))
-    for url, qs in by_page.items():
-        if url in stats:
-            stats[url].queries = sorted(qs, key=lambda x: (-x[1], -x[2]))[:top_queries]
+        by_query.setdefault(norm(page), {}).setdefault(q, []).append(row)
+    for url, s in stats.items():
+        if url in pages:
+            s.clicks, s.impressions, s.position = _combine(pages[url])
+        merged = [(q, _combine(rows)) for q, rows in by_query.get(url, {}).items()]
+        s.queries = sorted(((q, i, c) for q, (c, i, _) in merged),
+                           key=lambda x: (-x[1], -x[2]))[:top_queries]
     return list(stats.values())
 
 

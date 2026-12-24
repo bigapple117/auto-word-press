@@ -18,6 +18,23 @@ def test_merge_stats_matches_urls_and_keeps_zero_pages():
     assert stats["https://jalcheck.com/b/"].impressions == 0
 
 
+def test_merge_stats_combines_section_links():
+    """'#목차' 줄이 글 숫자를 덮어쓰거나 노출을 두 번 세지 않는다(2026-12-24)."""
+    u = "https://jalcheck.com/a/"
+    posts = [{"url": u}, {"url": "https://jalcheck.com/b/"}]
+    pages = [{"keys": [u], "clicks": 4, "impressions": 30, "position": 12.0},
+             {"keys": [u + "?m=1"], "clicks": 0, "impressions": 10, "position": 8.0},
+             {"keys": [u + "#jc-sec-1"], "clicks": 1, "impressions": 23, "position": 7.0},
+             {"keys": ["https://jalcheck.com/b/#jc-sec-1"], "clicks": 0, "impressions": 3, "position": 5.0},
+             {"keys": ["https://jalcheck.com/b/#jc-sec-2"], "clicks": 1, "impressions": 6, "position": 6.0}]
+    queries = [{"keys": [u, "q"], "clicks": 0, "impressions": 10, "position": 7},
+               {"keys": [u + "#jc-sec-1", "q"], "clicks": 1, "impressions": 9, "position": 7}]
+    a, b = merge_stats(posts, pages, queries)
+    assert (a.clicks, a.impressions, a.position) == (5, 40, 11.0)
+    assert a.queries == [("q", 10, 1)]
+    assert (b.clicks, b.impressions, b.position) == (1, 6, 6.0)
+
+
 def test_title_candidates_filters_new_and_unseen_pages():
     today = dt.date(2026, 12, 3)
     s = [PageStat("old-low", published="2026-11-01", impressions=100, clicks=0),
