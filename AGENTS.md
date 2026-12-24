@@ -11,6 +11,6 @@
 - 로그인·권한·돈·DB·동기화·삭제·보안 변경은 운영 반영 전에 작성자와 다른 회사 AI가 검토(`리뷰 --save-review`, 결과 REVIEW.md: PASS / CHANGES_REQUESTED / BLOCKED). 호출 실패면 배포하지 않음.
 - Claude 한도 소진으로 사용자가 직접 시키면 Codex·Gemini가 이어받되 커밋은 하지 않고 HANDOFF.md에 대행이라고 적음.
 - `sudo`와 다른 AI의 규칙 파일(`~/.claude/`, `CLAUDE.md`, `~/.gemini/GEMINI.md`, `~/.codex/AGENTS.md`) 수정 금지(Claude의 sudo는 예외).
-- 시작 때 AGENTS.md·PROJECT.md·Git 상태·HANDOFF.md 맨 위를 읽고, 끝나면 HANDOFF.md에 작업자·변경·검증·남은 일을 적음. 30KB를 넘으면 2주 지난 기록을 원문 그대로 HANDOFF-archive.md로 옮김.
+- 시작 때 AGENTS.md·PROJECT.md·Git 상태·HANDOFF.md 맨 위를 읽고, 끝나면 HANDOFF.md의 맨 위 "현재 상태" 칸은 고쳐 쓰고(남은 일은 `- 남은 일: …` 한 줄), 기록은 맨 끝에 `## YYYY-MM-DD 제목`과 3줄(작업자·변경 / 검증 / 한계)로 붙임. 기록이 5개를 넘으면 오래된 것부터 원문 그대로 HANDOFF-archive.md 끝으로 옮김(삭제 금지).
 - 새 프로젝트는 담당을 사용자에게 한 번 물음.
 <!-- END AI-TEAM -->
