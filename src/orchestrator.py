@@ -128,7 +128,8 @@ class Orchestrator:
             if api_pause.stale(cp.get("paused_at")) and "stale_ok" not in cp:
                 self._stale_gate(job, gathered)   # 7일 넘게 멈췄던 글: 바뀐 제도가 보이면 묻고 멈춤(_HeldForCheck)
             cp["content"] = make_content(self.svc, job["topic"], seconds, checks=checks, must_read=must_read,
-                                         gathered=gathered, recent_titles=recent, keep_title=keep_title, given=given)
+                                         gathered=gathered, recent_titles=recent, keep_title=keep_title, given=given,
+                                         with_shorts=with_shorts)
             db.save_checkpoint(self.conn, job_id, "content", cp["content"])
             db.clear_checkpoint(self.conn, job_id, ("gathered", "news_gate"))   # 글에 자료가 함께 저장되므로 비움
             cp.pop("news_gate", None)                                         # 글이 바뀌었으니 뉴스 주제 판정도 새로

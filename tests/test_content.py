@@ -1435,3 +1435,44 @@ def test_review_keeps_title_warning_and_blocks_generic_title():
     gen, _ = make_gen([json.dumps(good), _review_json(reviewed)])
     r = gen.review("근로장려금", SOURCES, 45, gen.generate("근로장려금", SOURCES, 45))
     assert r.content.title == good["title"]
+
+
+# ---------- 쇼츠 제목·위쪽 질문 자동 검사(2026-12-25): '최대' 누락, 제목과 겹치는 질문 ----------
+from src.ai_generator import SHORTS_TITLE_WARNING, shorts_title_problems  # noqa: E402
+
+
+def _shorts(title, hook, meta="보증료를 최대 40만 원까지 돌려받는 방법입니다."):
+    data = good_data()
+    data["meta_description"] = meta
+    data["shorts"].update(title=title, hook=hook)
+    return GenerationResult(model(data), "m", 1, ["원래 경고"])
+
+
+def test_shorts_title_problems():
+    def found(*a, **k):
+        return shorts_title_problems(_shorts(*a, **k).content)
+    assert "최대 40만 원" in found("보증보험 들었다면 40만 원 돌려받으세요", "집 있으면 탈락일까?")[0]
+    assert not found("보증보험 들었다면 최대 40만원 돌려받으세요", "집 있으면 탈락일까?")
+    assert not found("보증보험 40만 원 돌려받으세요", "집 있으면 탈락일까?", meta="보증료 40만 원을 돌려받습니다.")
+    assert found("전셋집 계약 전인데, 대출 자격 될까?", "전세대출 자격 될까?")
+    assert found("임신 확인했다면 이것부터 신청하세요", "임신 확인했다면?")
+    assert not found("전셋집 계약 전인데, 대출 자격 될까?", "")
+
+
+def test_polish_shorts_title_rewrites_once_or_warns():
+    bad = _shorts("보증보험 들었다면 40만 원 돌려받으세요", "집 있으면 탈락일까?")
+    ok = json.dumps({"title": "보증보험 들었다면 최대 40만 원 돌려받으세요", "hook": "집 있으면 탈락일까?"})
+    gen, client = make_gen([ok])
+    r = gen.polish_shorts_title(bad)
+    assert "최대 40만 원" in r.content.shorts.title and r.warnings == ["원래 경고"] and len(client.calls) == 1
+    assert r.content.shorts.scenes == bad.content.shorts.scenes
+
+    for reply in (json.dumps({"title": "최대 99만 원 받으세요", "hook": "집 있으면 탈락일까?"}), "깨진 JSON"):
+        gen, client = make_gen([reply])                 # 글에 없는 숫자·깨진 답: 원래 제목 유지 + 경고
+        r = gen.polish_shorts_title(bad)
+        assert r.content == bad.content and len(client.calls) == 1
+        assert r.warnings[0] == "원래 경고" and r.warnings[1].startswith(SHORTS_TITLE_WARNING)
+
+    gen, client = make_gen([])                          # 문제없으면 부르지 않음
+    good = _shorts("보증보험 들었다면 최대 40만 원 돌려받으세요", "집 있으면 탈락일까?")
+    assert gen.polish_shorts_title(good) is good and not client.calls

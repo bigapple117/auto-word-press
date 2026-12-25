@@ -44,6 +44,9 @@ class FakeGenerator:
 
     hold_topics: set = set()           # 사실 확인에서 근거 못 찾은 문장이 남는 주제(자동 발행 보류)
 
+    def polish_shorts_title(self, result):
+        return result
+
     def fact_check(self, topic, sources, seconds, result):
         from src.ai_generator import FactReport
         hold = topic in self.hold_topics

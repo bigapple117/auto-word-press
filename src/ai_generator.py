@@ -30,7 +30,8 @@ from src.content_schema import (MasterContent, Shorts, paragraph_text, section_p
 from src.source_fetcher import Source
 from templates.prompt_template import (CACHE_SYSTEM_INSTRUCTION, cache_contents, with_role,
                                       CHANGE_SYSTEM_INSTRUCTION, FACT_SYSTEM_INSTRUCTION, REVIEW_SYSTEM_INSTRUCTION, SHORTS_SYSTEM_INSTRUCTION, SYSTEM_INSTRUCTION,
-                                      build_change_prompt, build_fact_prompt, build_prompt, build_review_prompt, build_shorts_repair_prompt,
+                                      build_change_prompt, build_fact_prompt, build_prompt, build_review_prompt, build_shorts_headline_prompt,
+                                      build_shorts_repair_prompt,
                                       narration_budget, BODY_TARGET_CHARS)
 
 log = logging.getLogger(__name__)
@@ -117,6 +118,11 @@ class ReviewOutcome(BaseModel):
     unresolved: list[str] = Field(default_factory=list, description=(
         "자료끼리 다르거나 자료만으로 판단할 수 없는데 글에 남긴 것. 없으면 빈 목록"))
     content: MasterContent
+
+
+class ShortsHeadline(BaseModel):
+    title: str
+    hook: str
 
 
 class ClaimCheck(BaseModel):
@@ -449,6 +455,32 @@ def title_problems(title: str) -> list[str]:
         return [f"제목이 '{'·'.join(found)}'처럼 어느 글에나 붙는 말을 늘어놓았습니다. [제목 규칙]대로 제도 이름 뒤에 "
                 "이 글만의 구체적인 핵심(본문에 쓴 금액·기한·놓치는 조건 등) 하나를 넣어 제목만 다시 쓰세요."]
     return []
+
+
+SHORTS_TITLE_WARNING = "쇼츠 제목 확인 필요"
+_FIGURE = r"\d[\d,.]*\s*(?:억|천만|만|천)?\s*(?:\d[\d,]*\s*(?:천만|만|천)?\s*)?(?:원|%)"
+_TITLE_FIGURE = re.compile(_FIGURE)
+_CAP_WORD = re.compile("최대|최고|상한|한도")
+_CAPPED_FIGURE = re.compile(rf"(?:최대|최고|상한|한도)[^.\d]{{0,8}}({_FIGURE})")
+HOOK_OVERLAP_LIMIT = 0.7            # 질문의 두 글자 조각 중 제목에도 있는 비율. 이 이상이면 같은 말로 본다
+
+
+def shorts_title_problems(c: MasterContent) -> list[str]:
+    """쇼츠 제목이 본문의 '최대' 단서를 빼먹었거나, 위쪽 질문이 제목과 같은 말이면 고칠 점."""
+    title, hook = c.shorts.title, c.shorts.hook
+    problems: list[str] = []
+    if not _CAP_WORD.search(title):
+        body = " ".join(t for t in _all_texts(c) if t != title)
+        capped = {re.sub(r"[\s,]", "", m) for m in _CAPPED_FIGURE.findall(body)}
+        missing = [f for f in _TITLE_FIGURE.findall(title) if re.sub(r"[\s,]", "", f) in capped]
+        if missing:
+            problems.append(f"본문은 '최대 {missing[0]}'인데 쇼츠 제목에 '최대'가 없습니다. "
+                            "누구나 그만큼 받는 것처럼 보이지 않게 '최대'를 넣으세요.")
+    q, t = (re.sub(r"[\W_]", "", x) for x in (hook, title))
+    pairs = [q[i:i + 2] for i in range(len(q) - 1)]
+    if pairs and sum(p in t for p in pairs) / len(pairs) >= HOOK_OVERLAP_LIMIT:
+        problems.append(f"위쪽 질문 '{hook}'이 쇼츠 제목과 거의 같은 말입니다. 제목에 없는 다른 상황을 물으세요.")
+    return problems
 
 
 def check_content(
@@ -1327,6 +1359,33 @@ class ContentGenerator:
         if slug not in {o[0] for o in options}:
             raise GenerationError(f"목록에 없는 분류를 골랐습니다: {slug[:40]}")
         return slug
+
+    def polish_shorts_title(self, result: GenerationResult) -> GenerationResult:
+        """영상을 만들기 직전 쇼츠 제목·위쪽 질문 검사. 문제가 있으면 그 둘만 한 번 다시 쓰게 하고,
+        그래도 남으면 원래 것을 두고 승인 알림에 경고만 남긴다(글·영상 제작은 멈추지 않음)."""
+        c = result.content
+        problems = shorts_title_problems(c)
+        if not problems:
+            return result
+        try:
+            raw, _model = self._call_with_retry(
+                build_shorts_headline_prompt("\n".join(_article_units(c)), c.shorts.title, c.shorts.hook,
+                                             "\n".join(s.narration for s in c.shorts.scenes), problems),
+                schema=ShortsHeadline, system=SHORTS_SYSTEM_INSTRUCTION)
+            new = ShortsHeadline.model_validate_json(raw)
+            title, hook = new.title.strip(), new.hook.strip()
+            fixed = c.model_copy(update={"shorts": c.shorts.model_copy(update={"title": title, "hook": hook})})
+            known = _digits(" ".join(_all_texts(c)))
+            if (title and hook and len(title) <= 40 and len(hook) <= 20 and _digits(f"{title} {hook}") <= known
+                    and not shorts_title_problems(fixed)):
+                return GenerationResult(fixed, result.model, result.attempts, list(result.warnings),
+                                        [*result.fixes, f"쇼츠 제목·질문 고침: {title} / {hook}"])
+            log.warning("쇼츠 제목 고쳐 쓰기 불합격: %s / %s", title, hook)
+        except Exception as exc:  # noqa: BLE001 - 덧붙이는 단계라 실패해도 원래 제목으로 진행
+            log.warning("쇼츠 제목 고쳐 쓰기 실패: %s: %s", exc.__class__.__name__, exc)
+        return GenerationResult(c, result.model, result.attempts,
+                                [*result.warnings, *(f"{SHORTS_TITLE_WARNING}: {p}" for p in problems)],
+                                list(result.fixes))
 
     def _repair_shorts(
         self, content: MasterContent, sources: Sequence[Source], target_seconds: int

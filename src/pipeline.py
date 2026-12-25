@@ -231,7 +231,7 @@ def gathered_usable(gathered: Any, topic: str, must_read: Sequence[str] = (),
 def make_content(svc: Services, topic: str, target_seconds: int, checks: Sequence[str] = (),
                  must_read: Sequence[str] = (), gathered: dict | None = None,
                  recent_titles: Sequence[str] = (), keep_title: str | None = None,
-                 given: Sequence[dict] = ()) -> dict:
+                 given: Sequence[dict] = (), with_shorts: bool = False) -> dict:
     """must_read: 꼭 읽을 주소(근거 페이지가 바뀌어 자동 등록된 갱신이면 그 페이지). 검색 결과보다 앞에 둔다.
     gathered: gather_sources 결과(재시도 때 저장해 둔 것). 없으면 새로 모은다.
     recent_titles: 최근 글 제목(새 제목이 같은 틀을 피하게). keep_title: 발행 글 갱신이면 원래 제목(그대로 유지)."""
@@ -250,6 +250,8 @@ def make_content(svc: Services, topic: str, target_seconds: int, checks: Sequenc
         result = svc.generator.review(topic, sources, target_seconds, result)
         # 사실 확인: 문장마다 자료와 대조, 끝내 근거를 못 찾은 글은 아침 자동 발행에서 뺀다
         result, fact = svc.generator.fact_check(topic, sources, target_seconds, result)
+    if with_shorts:     # 영상 화면에 박히는 제목·질문이라 영상을 만들기 전에 확인(영상 없는 글은 부르지 않음)
+        result = svc.generator.polish_shorts_title(result)
     warnings = list(result.warnings)
     fallback = result.model != svc.settings.gemini_model
     if fallback:
