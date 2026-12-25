@@ -250,7 +250,7 @@ def make_content(svc: Services, topic: str, target_seconds: int, checks: Sequenc
         result = svc.generator.review(topic, sources, target_seconds, result)
         # 사실 확인: 문장마다 자료와 대조, 끝내 근거를 못 찾은 글은 아침 자동 발행에서 뺀다
         result, fact = svc.generator.fact_check(topic, sources, target_seconds, result)
-    if with_shorts:     # 영상 화면에 박히는 제목·질문이라 영상을 만들기 전에 확인(영상 없는 글은 부르지 않음)
+    if with_shorts:     # 질문은 영상 화면에 박히고 제목은 업로드에 쓰여, 영상을 만들기 전에 확인(영상 없는 글은 부르지 않음)
         result = svc.generator.polish_shorts_title(result)
     warnings = list(result.warnings)
     fallback = result.model != svc.settings.gemini_model
