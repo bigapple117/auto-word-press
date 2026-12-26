@@ -342,3 +342,297 @@ def test_reform_news_warns_and_lowers_score_and_year_is_dropped_in_november():
 def test_is_reform_news(text, reform):
     from src.topic_finder import is_reform_news
     assert is_reform_news(text, 2026) is reform
+
+
+def test_discovery_query_rotation_is_deterministic_and_covers_all_within_two_days():
+    from src.topic_finder import (DISCOVERY_QUERIES, OFFICIAL_DISCOVERY_QUERIES, OFFICIAL_QUERIES_PER_TURN,
+                                  ROTATING_NEWS_QUERY_GROUPS, news_discovery_queries, official_discovery_queries)
+    d0 = date(2026, 12, 26)
+    # 같은 날짜·회차는 결정적으로 동일, 오전(0)과 오후(1)는 회전
+    assert news_discovery_queries(d0, 0) == news_discovery_queries(d0, 0)
+    assert news_discovery_queries(d0, 0) != news_discovery_queries(d0, 1)
+    assert official_discovery_queries(d0, 0) == official_discovery_queries(d0, 0)
+    assert official_discovery_queries(d0, 0) != official_discovery_queries(d0, 1)
+    # 기본 7개 유지 + 분야별 10개 추가, 공식 6개
+    q0 = news_discovery_queries(d0, 0)
+    assert tuple(q0[:len(DISCOVERY_QUERIES)]) == DISCOVERY_QUERIES
+    assert len(q0) == len(DISCOVERY_QUERIES) + len(ROTATING_NEWS_QUERY_GROUPS)
+    assert len(official_discovery_queries(d0, 0)) == OFFICIAL_QUERIES_PER_TURN
+    # 2일(4회차)이면 뉴스 순환 전체·공식 질의 전체를 한 바퀴 돈다
+    seen_news, seen_off = set(), set()
+    for day_offset in range(2):
+        d = date(2026, 12, 26 + day_offset)
+        for slot in (0, 1):
+            seen_news.update(news_discovery_queries(d, slot))
+            seen_off.update(official_discovery_queries(d, slot))
+    all_rotating = {q for group in ROTATING_NEWS_QUERY_GROUPS for q in group}
+    assert all_rotating <= seen_news
+    assert set(OFFICIAL_DISCOVERY_QUERIES) <= seen_off
+    # 건강·의료·정책금융(대출·적금) 금지
+    banned = ("건강", "의료", "병원", "검진", "간병", "대출", "적금", "융자")
+    for q in (*all_rotating, *OFFICIAL_DISCOVERY_QUERIES):
+        assert not any(b in q for b in banned), f"범위 밖 검색어: {q}"
+
+
+def test_round_robin_gives_later_queries_fair_share_within_caps():
+    from src.topic_finder import (MAX_NEWS_TITLES, MAX_OFFICIAL_TITLES, _Budget, news_discovery_queries,
+                                  official_discovery_queries, recent_headlines, recent_official_titles)
+    nqs = news_discovery_queries(TODAY, 0)
+    oqs = official_discovery_queries(TODAY, 0)
+    s = FakeSearch(
+        news={q: [news(f"N{qi}-{j}") for j in range(20)] for qi, q in enumerate(nqs)},
+        web={q: [gov(f"O{qi}-{j}", f"https://www.gov.kr/{qi}/{j}") for j in range(10)] for qi, q in enumerate(oqs)},
+    )
+    budget = _Budget(200, 60, lambda: 0.0)
+    n_titles = recent_headlines(s, TODAY, budget, slot=0)
+    o_titles = recent_official_titles(s, TODAY, budget, slot=0)
+    assert len(n_titles) == MAX_NEWS_TITLES
+    assert len(o_titles) == MAX_OFFICIAL_TITLES
+    # 맨 뒤 질의 결과도 빠짐없이 들어감
+    assert any(t.startswith(f"N{len(nqs) - 1}-") for t in n_titles)
+    assert any(t.startswith(f"O{len(oqs) - 1}-") for t in o_titles)
+
+
+@pytest.mark.parametrize("title, past", [
+    ("2025년 청년월세 한시 특별지원 안내", True),
+    ("2024~2025년 에너지바우처 공고", True),
+    ("2025.04.01 지원사업 안내", True),
+    ("2025 개인사업자 지원 사업 안내", True),
+    ("2025 명절 민생지원금 안내", True),
+    ("2025 원서 접수 안내", True),
+    ("2008년 기초노령연금 공고", True),
+    ("1999년 구제도 안내", True),
+    ("2045년 장기계획 안내", False),
+    ("2025~2026년 청년 지원 안내", False),
+    ("2026년 청년월세 지원 안내", False),
+    ("2027년 출산지원금 안내", False),
+    ("청년월세 지원 신청 안내", False),
+    ("선착순 2020명 교통비 지원", False),
+    ("선착순 2020 명 교통비 지원", False),
+    ("2000만원 상당 혜택 안내", False),
+    ("2000 만원 상당 혜택 안내", False),
+    ("2020 개 사업장 지원", False),
+])
+def test_is_past_year_only(title, past):
+    from src.topic_finder import is_past_year_only
+    assert is_past_year_only(title, 2026) is past
+
+
+def test_validate_discovered_requires_region_in_same_title_and_keeps_only_matched_evidence():
+    news_titles = ["서울시 다른사업 신청 시작", "무관한 기사 제목"]
+    official_titles = ["2026년 부산시 청년이사비 지원 공고", "2026년 전국청년패스 신청 안내"]
+    drops: dict[str, list[str]] = {}
+    items = [
+        # 서울시 뉴스 + 부산시 공식 공고 섞어 인용 → 같은 제목에 지역·제도명이 함께 없으므로 탈락
+        dsc([0, 2], "청년이사비 지원", scope="광역", region="서울시", field="주거"),
+        # 무관한 뉴스(1) + 공식 공고(3) 인용 → 통과하되 실제 일치한 공식 제목만 근거로 저장
+        dsc([1, 3], "전국청년패스"),
+    ]
+    out = validate_discovered(items, news_titles, [], official_titles=official_titles, drops=drops)
+    assert drops == {"지역없음": ["청년이사비 지원"]}
+    assert len(out) == 1
+    assert out[0].name == "전국청년패스"
+    assert out[0].discovered_from == "official"
+    assert out[0].news_titles == ("2026년 전국청년패스 신청 안내",)
+
+
+def test_find_stats_log_line_includes_all_dropped_names_without_truncation():
+    from src.topic_finder import FindStats
+    names = [f"탈락제도{i}" for i in range(12)]
+    st = FindStats(news_titles=20, official_titles=10, ai_picked=12, validate_drops={"중복": names})
+    line = st.log_line(0)
+    assert "외 " not in line
+    for name in names:
+        assert name in line
+
+
+def test_official_discovery_excludes_past_year_and_marks_official_reason():
+    from src.topic_finder import official_discovery_queries
+    oq0 = official_discovery_queries(TODAY, 0)[0]
+    s = FakeSearch(
+        web={
+            oq0: [
+                SearchHit("블로그 글", "https://blog.naver.com/x", ""),
+                gov("2025년 옛날지원금 공고", "https://www.bokjiro.go.kr/old"),
+                gov("2026년 청년이사지원 신청 안내", "https://www.bokjiro.go.kr/new"),
+            ],
+            "2026년 청년이사지원": [gov("2026년 청년이사지원 신청 안내", "https://www.bokjiro.go.kr/new")],
+        },
+        news={},
+    )
+    disc = DiscoveredList(items=[dsc([0], "청년이사지원", field="주거", agency="국토교통부")]).model_dump_json()
+    phrased = PhrasedList(items=[
+        {"key": "청년이사지원:2026:new", "topic": "청년이사지원 신청 대상과 지원 방법"},
+    ]).model_dump_json()
+    gen = FakeGen([disc, phrased])
+    result = find_candidates(s, TopicWriter(gen), [], [], today=TODAY, slot=0)
+    # 프롬프트에 공식 제목 구분·지난 연도 제외 지시 있고, 지난 연도 공고는 코드에서 이미 빠짐
+    discover_prompt = gen.prompts[0][1]
+    assert "공식 사이트 제목:" in discover_prompt and "지난 연도" in discover_prompt
+    assert "옛날지원금" not in discover_prompt and "2026년 청년이사지원 신청 안내" in discover_prompt
+    assert len(gen.prompts) == 2                             # Gemini 호출은 discover 1 + phrase 1 유지
+    assert len(result.candidates) == 1
+    c = result.candidates[0]
+    assert c.seed.discovered and c.seed.discovered_from == "official"
+    assert any("공식 사이트에서 찾은 제도" in r for r in c.reasons)
+    assert not any("최근 뉴스" in r for r in c.reasons)
+    assert "공식 사이트에서 새 제도 1개 발견" in result.notes
+
+
+def test_drop_reasons_are_logged_in_one_info_line_and_summarized(caplog):
+    import logging
+    from src.topic_finder import official_discovery_queries
+    oq0 = official_discovery_queries(TODAY, 0)[0]
+    s = FakeSearch(
+        news={
+            "지원금 신청 시작": [
+                news("문화패스 신청 시작"),
+                news("근거없는제도 신청 시작"),
+                news("평창군 평창청년수당 신청 시작"),
+                news("KB 청년 적금 출시"),
+                news("실손보험 청구 간소화"),
+            ],
+            "문화패스": [news("문화패스 신청 조기 마감")],
+        },
+        web={
+            oq0: [gov("2026년 공식바우처 신청 안내", "https://www.bokjiro.go.kr/b")],
+            "2026년 평창청년수당": [gov("평창청년수당", "https://www.pc.go.kr/a")],
+            "2026년 공식바우처": [gov("공식바우처", "https://www.bokjiro.go.kr/b")],
+        },
+        trend={ANCHOR_QUERY: series([100] * 13), "평창청년수당": series([1] * 13)},
+    )
+    disc = DiscoveredList(items=[
+        dsc([0], "문화패스"),                                                    # 판정: 종료
+        dsc([1], "근거없는제도"),                                                # 판정: 공식근거없음
+        dsc([2], "평창청년수당", scope="시군구", region="평창군"),                # 판정: 관심도부족
+        dsc([3], "청년 적금", public=False),                                     # 검사: 광고
+        dsc([4], "실손보험 청구 간소화", field="건강·의료"),                      # 검사: 범위밖
+        dsc([0], "지어낸제도"),                                                  # 검사: 제목없음
+        dsc([5], "공식바우처"),                                                  # 통과
+    ]).model_dump_json()
+    phrased = PhrasedList(items=[
+        {"key": "공식바우처:2026:new", "topic": "공식바우처 신청 대상과 받는 방법"},
+    ]).model_dump_json()
+    gen = FakeGen([disc, phrased])
+    with caplog.at_level(logging.INFO, logger="src.topic_finder"):
+        result = find_candidates(s, TopicWriter(gen), [], [], today=TODAY, slot=0)
+    assert [c.seed.name for c in result.candidates] == ["공식바우처"]
+    st = result.stats
+    assert st.news_titles == 5 and st.official_titles == 1 and st.ai_picked == 7
+    assert st.validate_drops == {"광고": ["청년 적금"], "범위밖": ["실손보험 청구 간소화"], "제목없음": ["지어낸제도"]}
+    assert st.assess_drops == {"종료": ["문화패스"], "공식근거없음": ["근거없는제도"], "관심도부족": ["평창청년수당"]}
+    assert "뉴스 5·공식 1" in result.summary and "AI 7" in result.summary
+    assert "광고 1" in result.summary and "종료 1" in result.summary and "공식근거없음 1" in result.summary
+    info_lines = [r.message for r in caplog.records if r.levelname == "INFO" and "주제 찾기 요약:" in r.message]
+    assert len(info_lines) == 1
+    line = info_lines[0]
+    for token in ("뉴스 5건", "공식 1건", "AI선별 7개", "청년 적금", "실손보험 청구 간소화", "문화패스", "근거없는제도", "평창청년수당"):
+        assert token in line
+
+
+def test_budget_leaves_room_for_all_base_seeds_even_in_new_year():
+    seeds = load_seeds()
+    assert len(seeds) >= 90
+    written_all = [Written(s.name, 2026, i + 1, 100 + i, date(2026, 11, 1)) for i, s in enumerate(seeds)]
+    s = FakeSearch(news={"지원금 신청 시작": [news("새지원금 신청 시작", "Fri, 08 Jan 2027 09:00:00 +0900")]},
+                   web={"2027년 새지원금": [gov("2027년 새지원금")]})
+    disc = DiscoveredList(items=[dsc([0], "새지원금")]).model_dump_json()
+    phrased = PhrasedList(items=[{"key": "새지원금:2027:new", "topic": "2027년 새지원금 신청 방법과 대상"}]).model_dump_json()
+    gen = FakeGen([disc, phrased])
+    result = find_candidates(s, TopicWriter(gen), seeds, written_all, today=date(2027, 1, 10), slot=0)
+    assert result.stats.unchecked == 0
+    assert result.api_calls < 400
+    assert len(gen.prompts) == 2
+    assert [c.seed.name for c in result.candidates] == ["새지원금"]
+
+
+def test_ended_official_evidence_without_news_is_dropped_as_ended():
+    from src.topic_finder import official_discovery_queries
+    oq0 = official_discovery_queries(TODAY, 0)[0]
+    s = FakeSearch(
+        web={
+            oq0: [
+                gov("2026년 청년이사지원 신청 마감", "https://www.bokjiro.go.kr/closed"),
+                gov("2026년 청년문화패스 마감 임박 안내", "https://www.bokjiro.go.kr/open"),
+            ],
+            "2026년 청년이사지원": [gov("2026년 청년이사지원 신청 마감", "https://www.bokjiro.go.kr/closed")],
+            "2026년 청년문화패스": [gov("2026년 청년문화패스 안내", "https://www.bokjiro.go.kr/open")],
+        },
+        news={},
+    )
+    disc = DiscoveredList(items=[
+        dsc([0], "청년이사지원", field="주거"),
+        dsc([1], "청년문화패스"),
+    ]).model_dump_json()
+    phrased = PhrasedList(items=[
+        {"key": "청년문화패스:2026:new", "topic": "청년문화패스 신청 자격과 받는 방법"},
+    ]).model_dump_json()
+    result = find_candidates(s, TopicWriter(FakeGen([disc, phrased])), [], [], today=TODAY, slot=0)
+    assert [c.seed.name for c in result.candidates] == ["청년문화패스"]
+    assert result.stats.validate_drops == {"종료": ["청년이사지원"]}
+    # validate_discovered를 거치지 않고 assess에 직접 들어온 종료 공식 근거도 제외
+    direct = find_candidates(
+        s, None, [seed("청년이사지원", discovered=True, discovered_from="official",
+                       news_titles=("2026년 청년이사지원 신청 마감",))], [], today=TODAY,
+    )
+    assert direct.candidates == [] and direct.stats.assess_drops == {"종료": ["청년이사지원"]}
+
+
+def test_mixed_news_and_official_evidence_keeps_matching_source_titles_and_checks_all_for_end():
+    news_titles = ["청년교통패스 신청 시작", "서울시 출산축하금 확대", "청년이사지원 신청 접수"]
+    official_titles = [
+        "2026년 청년교통패스 안내",
+        "2026년 부산시 출산축하금 안내",
+        "2026년 청년이사지원 신청 마감",
+    ]
+    drops: dict[str, list[str]] = {}
+    items = [
+        # 뉴스(0)+공식(3) 혼합 → 출처 news, 저장 제목은 뉴스만
+        dsc([0, 3], "청년교통패스"),
+        # 지역 비교: 서울(뉴스) + 부산(공식) → 출처 news, 저장 제목은 뉴스만
+        dsc([1], "서울시 출산축하금", "서울 출산축하금", scope="광역", region="서울시", group="출산축하금"),
+        dsc([4], "부산시 출산축하금", "부산 출산축하금", scope="광역", region="부산시", group="출산축하금"),
+        # 뉴스(2) 진행 중 + 공식(5) 마감 → 전체 맞은 제목으로 종료 검사해 제외
+        dsc([2, 5], "청년이사지원", field="주거"),
+    ]
+    out = validate_discovered(items, news_titles, [], official_titles=official_titles, drops=drops)
+    by = {s.name: s for s in out}
+    assert drops == {"종료": ["청년이사지원"]}
+    assert by["청년교통패스"].discovered_from == "news"
+    assert by["청년교통패스"].news_titles == ("청년교통패스 신청 시작",)
+    cmp = by["출산축하금 지역별 비교"]
+    assert cmp.discovered_from == "news"
+    assert cmp.news_titles == ("서울시 출산축하금 확대",)
+
+
+def test_discovery_time_cap_leaves_budget_for_base_seeds_and_logs_skipped(caplog):
+    import logging
+    now = [0.0]
+
+    class SlowSearch(FakeSearch):
+        def news(self, q, display=10):
+            now[0] += 4.0                                    # 탐색 질의 3회면 12초 > 30/3(10초)
+            return super().news(q, display=display)
+
+        def web(self, q, display=20):
+            now[0] += 1.0
+            return super().web(q, display=display)
+
+    s = SlowSearch(
+        news={"지원금 신청 시작": [news("새지원금 신청 시작")]},
+        web={"2026년 기초연금": [gov("기초연금 안내")]},
+    )
+    gen = FakeGen([
+        DiscoveredList(items=[]).model_dump_json(),
+        PhrasedList(items=[{"key": "기초연금:2026:new", "topic": "기초연금 신청 자격과 받는 방법"}]).model_dump_json(),
+    ])
+    with caplog.at_level(logging.INFO, logger="src.topic_finder"):
+        result = find_candidates(s, TopicWriter(gen), [seed("기초연금")], [], today=TODAY,
+                                 seconds=30.0, clock=lambda: now[0], slot=0)
+    # 탐색(17+6=23개) 중 3개만 돌고 나머지 20개는 시간 1/3 상한으로 생략 → 기본 목록 '기초연금'은 정상 판정
+    assert result.stats.discover_skipped == 20
+    assert result.stats.unchecked == 0
+    assert [c.seed.name for c in result.candidates] == ["기초연금"]
+    info = [r.message for r in caplog.records if r.levelname == "INFO" and "주제 찾기 요약:" in r.message][0]
+    assert "탐색생략 20건" in info
+    assert "탐색생략 20" in result.summary

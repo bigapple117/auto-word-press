@@ -45,11 +45,64 @@ DEFAULT_LIMIT = 10
 CATEGORY_CAP = 7
 MAX_UPDATES = 3                       # 기존 글 고치기 후보 상한
 MAX_DISCOVERED = 15
+MAX_NEWS_TITLES = 120
+MAX_OFFICIAL_TITLES = 40
+OFFICIAL_QUERIES_PER_TURN = 6
 NEWS_DAYS = 21
-NEXT_YEAR_FROM_MONTH = 11             # 이 달부터는 새 주제 문장에서 연도를 뺀다                        # 새 제도 찾기에 쓰는 뉴스 기간
+NEXT_YEAR_FROM_MONTH = 11             # 이 달부터는 새 주제 문장에서 연도를 뺀다
 DISCOVERY_QUERIES = (
     "지원금 신청 시작", "신청 접수 시작 지원", "새로 생긴 지원 제도", "지원 대상 확대 신청",
     "세액공제 확대", "감면 신청 접수", "바우처 신청 시작",
+)
+# 분야별 순환 뉴스 검색어(기본·주거·연금 범위만. 건강·의료·정책금융 제외, 회차당 분야별 1개씩 총 10개 추가)
+ROTATING_NEWS_QUERY_GROUPS: tuple[tuple[str, ...], ...] = (
+    # 육아·출산
+    ("출산 지원금 신청", "육아 수당 신청 접수", "보육료 양육 지원 확대", "다자녀 혜택 지원 신청"),
+    # 청년
+    ("청년 지원금 신청 접수", "청년 수당 모집 시작", "청년 월세 이사비 지원", "청년 문화 교통 바우처"),
+    # 노년·연금
+    ("기초연금 노인 지원 신청", "어르신 수당 바우처 신청", "국민연금 퇴직연금 개편", "고령자 복지 혜택 신청"),
+    # 주거
+    ("월세 지원금 신청 접수", "전세보증료 지원 신청", "주거비 이사비 지원 사업", "신혼부부 주거 지원 신청"),
+    # 세금·연말정산
+    ("연말정산 세액공제 신설", "소득공제 세금 감면 확대", "지방세 취득세 감면 신청", "세금 환급금 신청 안내"),
+    # 교통
+    ("교통비 환급 지원 신청", "대중교통 패스 지원 확대", "어린이 청소년 교통비 지원", "통근 통학 교통비 바우처"),
+    # 에너지·통신요금
+    ("전기요금 가스요금 감면 신청", "난방비 냉방비 지원 신청", "에너지 캐시백 바우처 신청", "통신비 요금 감면 지원"),
+    # 장애·돌봄
+    ("장애인 수당 바우처 신청", "돌봄 서비스 이용권 신청", "한부모 가족 양육비 지원", "긴급 돌봄 지원 신청"),
+    # 일자리·교육
+    ("구직촉진수당 취업 지원 신청", "교육비 장학금 신청 접수", "직업훈련 교육 바우처 신청", "평생교육 이용권 신청"),
+    # 농어촌·소상공인 개인 대상
+    ("농어민 수당 직불금 신청", "소상공인 공과금 배달비 지원", "자영업자 고용보험료 지원 신청", "영세 소상공인 바우처 지원"),
+)
+# 공식 사이트 웹검색 순환 질의(회차당 6개, 4회차=2일이면 전체 1바퀴. 건강·의료·정책금융 제외)
+OFFICIAL_DISCOVERY_QUERIES: tuple[str, ...] = (
+    "출산 육아 지원금 신청 안내",
+    "청년 지원금 바우처 신청 안내",
+    "노인 기초연금 복지 지원 안내",
+    "월세 주거비 지원 신청 안내",
+    "세액공제 소득공제 감면 안내",
+    "교통비 환급 지원 신청 안내",
+    "전기 가스 난방비 감면 신청 안내",
+    "장애인 돌봄 서비스 지원 안내",
+    "구직 취업 교육비 지원 신청 안내",
+    "농어민 수당 소상공인 지원 안내",
+    "다자녀 보육 양육 지원 사업",
+    "청년 수당 이사비 지원 사업",
+    "국민연금 퇴직연금 혜택 안내",
+    "전세보증료 신혼부부 주거 지원",
+    "지방세 취득세 감면 환급 안내",
+    "대중교통 패스 청소년 교통비 지원",
+    "통신비 에너지 바우처 감면 안내",
+    "한부모 가족 양육비 돌봄 지원",
+    "평생교육 바우처 장학금 신청 안내",
+    "자영업자 소상공인 공과금 바우처 지원",
+    "정부 지원금 바우처 신청 안내",
+    "복지로 지원 제도 신청 안내",
+    "생활요금 감면 혜택 신청 안내",
+    "아이돌봄 방과후 돌봄 지원 안내",
 )
 CHANGE_WORDS = ("개편", "변경", "인상", "확대", "신설", "개정", "상향", "완화", "축소", "달라진", "바뀐", "바뀌")
 END_WORDS = ("종료", "폐지", "중단", "마감")
@@ -111,6 +164,7 @@ class Seed:
     agency: str = ""                  # 주관 기관(뉴스 주제: 광고성 기사 거르기·확인용)
     group: str = ""                   # 지역을 뺀 제도 종류 이름(지역별 비교 묶기용)
     compare_with: tuple[str, ...] = ()   # 같은 종류의 다른 지역 제도·글 → 지역별 비교 글 후보(자동 등록 안 함)
+    discovered_from: str = ""         # 새 제도 발굴 출처("news" | "official", 기본 목록은 빈 문자열)
 
     @property
     def is_regional(self) -> bool:
@@ -253,17 +307,69 @@ class Candidate:
 
 
 @dataclass
+class FindStats:
+    """한 회차 주제 찾기의 단계별 집계와 탈락 이유."""
+    news_titles: int = 0
+    official_titles: int = 0
+    ai_picked: int = 0
+    validated: int = 0
+    validate_drops: dict[str, list[str]] = field(default_factory=dict)
+    assess_drops: dict[str, list[str]] = field(default_factory=dict)
+    written_skipped: int = 0
+    discover_skipped: int = 0
+    unchecked: int = 0
+
+    def _fmt_drops(self, drops: dict[str, list[str]], with_names: bool) -> str:
+        total = sum(len(v) for v in drops.values())
+        if not total:
+            return "0"
+        parts = []
+        for reason, names in drops.items():
+            if with_names:
+                parts.append(f"{reason} {len(names)}[{', '.join(names)}]")
+            else:
+                parts.append(f"{reason} {len(names)}")
+        return f"{total}({', '.join(parts)})"
+
+    def log_line(self, final_count: int) -> str:
+        v = self._fmt_drops(self.validate_drops, with_names=True)
+        a = self._fmt_drops(self.assess_drops, with_names=True)
+        extra = ""
+        if self.discover_skipped:
+            extra += f", 탐색생략 {self.discover_skipped}건"
+        if self.unchecked:
+            extra += f", 한도미확인 {self.unchecked}"
+        return (
+            f"주제 찾기 요약: 뉴스 {self.news_titles}건, 공식 {self.official_titles}건, "
+            f"AI선별 {self.ai_picked}개, 검사통과 {self.validated}개, "
+            f"검사탈락 {v}, 판정탈락 {a}, 기작성 {self.written_skipped}개{extra}, 최종 {final_count}개"
+        )
+
+    def short_summary(self) -> str:
+        v = self._fmt_drops(self.validate_drops, with_names=False)
+        a = self._fmt_drops(self.assess_drops, with_names=False)
+        extra = ""
+        if self.discover_skipped:
+            extra += f" / 탐색생략 {self.discover_skipped}"
+        if self.unchecked:
+            extra += f" / 한도미확인 {self.unchecked}"
+        return f"뉴스 {self.news_titles}·공식 {self.official_titles} / AI {self.ai_picked} / 검사탈락 {v} / 판정탈락 {a}{extra}"
+
+
+@dataclass
 class FindResult:
     candidates: list[Candidate]
     notes: list[str]                   # 사람에게 보여 줄 진행 안내(부족 이유 등)
     api_calls: int = 0
+    summary: str = ""                  # 회차 짧은 요약(장부 기록·0편 알림용)
+    stats: FindStats | None = None
 
 
 # ---- Gemini (짧은 호출 2번) ----
 
 class Discovered(BaseModel):
-    ids: list[int] = Field(description="근거가 된 뉴스 제목 번호")
-    name: str = Field(description="제도 정식 이름(뉴스 제목에 나온 그대로)")
+    ids: list[int] = Field(description="근거가 된 제목 번호")
+    name: str = Field(description="제도 정식 이름(제목에 나온 그대로)")
     query: str = Field(description="사람들이 검색할 짧은 말(15자 이내)")
     category: Literal["지원금", "세금", "절약"]
     field: Literal["기본", "주거", "연금", "건강·의료", "정책금융", "기타"] = Field(
@@ -294,7 +400,7 @@ class PhrasedList(BaseModel):
 
 DISCOVER_SYSTEM = (
     "너는 한국 생활 돈 정보 블로그(지원금·세금·절약·주거·연금 제도)의 편집자다. "
-    "주어진 뉴스 제목에 실제로 나온 제도만 고른다. 제목에 없는 제도명·금액·날짜·지역을 지어내지 않는다."
+    "주어진 제목(뉴스·공식 사이트)에 실제로 나온 제도만 고른다. 제목에 없는 제도명·금액·날짜·지역을 지어내지 않는다."
 )
 PHRASE_SYSTEM = (
     "너는 한국 생활 돈 정보 블로그의 편집자다. 검색하는 사람이 바로 알아볼 블로그 주제 문장을 만든다. "
@@ -302,27 +408,40 @@ PHRASE_SYSTEM = (
 )
 
 
-def build_discover_prompt(titles: Sequence[str], known: Sequence[str], existing: Sequence[str] = ()) -> str:
-    lines = "\n".join(f"{i}. {t}" for i, t in enumerate(titles))
+def build_discover_prompt(
+    titles: Sequence[str],
+    known: Sequence[str],
+    existing: Sequence[str] = (),
+    official_titles: Sequence[str] = (),
+) -> str:
+    news_lines = "\n".join(f"{i}. {t}" for i, t in enumerate(titles)) or "(없음)"
     done = "\n".join(f"- {t}" for t in existing) or "- (없음)"
+    sections = f"뉴스 제목:\n{news_lines}"
+    if official_titles:
+        offset = len(titles)
+        off_lines = "\n".join(f"{offset + i}. {t}" for i, t in enumerate(official_titles))
+        sections += f"\n\n공식 사이트 제목:\n{off_lines}"
     return (
-        "아래 최근 뉴스 제목에서, 일반 국민이 신청하거나 혜택을 받는 '지원금·세금 공제·요금 할인·주거·연금' 제도를 "
+        "아래 최근 뉴스 제목과 공식 사이트 제목에서, 일반 국민이 신청하거나 혜택을 받는 "
+        "'지원금·세금 공제·요금 할인·주거·연금' 제도를 "
         f"최대 {MAX_DISCOVERED}개 골라라. 전국 제도를 먼저, 그다음 광역 시·도, 시·군·구 제도 순으로.\n"
         "- 이미 아는 제도 목록에 있는 것은 빼라.\n"
         "- 기업 대상 사업, 정치·사건 기사, 은행·카드사·기업의 상품 홍보(광고성 기사)는 빼라.\n"
         "- 신청이 끝났거나 종료·폐지된 제도, 아직 검토·논의 단계인 제도는 빼라.\n"
-        "- name은 뉴스 제목에 나온 표기 그대로, ids는 그 제도가 나온 제목 번호.\n"
-        "- 광역·시군구 제도는 region에 뉴스 제목에 나온 지역명을 적어라.\n"
+        "- 공식 사이트 제목에는 오래된 공고가 섞여 있을 수 있다. 지난 연도 사업이나 마감된 공고는 빼라.\n"
+        "- name은 제목에 나온 표기 그대로, ids는 그 제도가 나온 제목 번호.\n"
+        "- 광역·시군구 제도는 region에 제목에 나온 지역명을 적어라.\n"
         "- '이미 쓴 글 주제'와 같은 제도면 duplicate_of에, 다른 지역의 같은 종류 제도면 similar_existing에 "
         "그 주제 문장을 그대로 옮겨 적어라.\n\n"
-        f"이미 아는 제도: {', '.join(known)}\n\n이미 쓴 글 주제:\n{done}\n\n뉴스 제목:\n{lines}"
+        f"이미 아는 제도: {', '.join(known)}\n\n이미 쓴 글 주제:\n{done}\n\n{sections}"
     )
 
 
 def build_phrase_prompt(items: Sequence[Candidate]) -> str:
     rows = []
     for c in items:
-        extra = f" / 참고 뉴스: {' | '.join(c.news_titles[:3])}" if c.news_titles else ""
+        ref_label = "참고 공식 제목" if c.seed.discovered_from == "official" else "참고 뉴스"
+        extra = f" / {ref_label}: {' | '.join(c.news_titles[:3])}" if c.news_titles else ""
         rows.append(f"- key={c.key} / 제도={c.seed.name} / 기준 연도={c.year} / 종류={KIND_KO[c.kind]} / "
                     f"분야={c.seed.category} / 이유={', '.join(c.reasons) or '-'}{extra}")
     return (
@@ -358,36 +477,79 @@ def valid_topic(text: str, c: Candidate) -> bool:
     return all(n == str(c.year) for n in numbers)
 
 
-def validate_discovered(items: Sequence[Discovered], titles: Sequence[str],
-                        seeds: Sequence[Seed], fields: Sequence[str] = NEWS_FIELDS) -> list[Seed]:
+def validate_discovered(
+    items: Sequence[Discovered],
+    titles: Sequence[str],
+    seeds: Sequence[Seed],
+    fields: Sequence[str] = NEWS_FIELDS,
+    official_titles: Sequence[str] = (),
+    drops: dict[str, list[str]] | None = None,
+) -> list[Seed]:
     """제목에 실제로 나온 공공 제도만, 지금 범위(fields) 안에서, 기본 목록·이미 쓴 글과 겹치지 않게.
     지역 제도는 지역명이 근거 제목에 실제로 나와야 한다. 같은 종류의 다른 지역 제도(이미 쓴 글 또는 이번에 찾은
     다른 지역)가 있으면 지역별 비교 글 후보 하나로 묶는다(지역마다 따로 찍어내지 않음, 사용자 결정)."""
+    all_titles = [*titles, *official_titles]
+    news_count = len(titles)
     out: list[Seed] = []
+
+    def drop(reason: str, label: str) -> None:
+        if drops is not None:
+            drops.setdefault(reason, []).append(label)
+
     for d in items:
         name, query = d.name.strip(), d.query.strip()
+        label = name or "(이름없음)"
         region = d.region.strip() if d.scope != "전국" else ""
-        refs = [titles[i] for i in d.ids if 0 <= i < len(titles)]
+        ref_pairs = [(i, all_titles[i]) for i in d.ids if 0 <= i < len(all_titles)]
         if not name or not query or len(query) > 20 or len(name) > 30:
+            drop("형식", label)
             continue
-        if not d.public or d.field not in fields or d.duplicate_of.strip():
-            continue                                   # 광고·민간 상품, 아직 범위 밖 분야, 이미 쓴 제도
-        if not refs or not any(norm(name) in norm(t) for t in refs):
+        if not d.public:
+            drop("광고", name)
+            continue
+        if d.field not in fields:
+            drop("범위밖", name)
+            continue
+        if d.duplicate_of.strip():
+            drop("중복", name)
+            continue
+        matched = [(i, t) for i, t in ref_pairs if norm(name) in norm(t)]
+        if not matched:
+            drop("제목없음", name)
             continue                                   # 제목에 없는 제도명(지어냄)
-        if d.scope != "전국" and (not region or not any(region_core(region) in t for t in refs)):
-            continue                                   # 지역이 비었거나 제목에 없는 지역(지어냄)
+        if d.scope != "전국":
+            if not region:
+                drop("지역없음", name)
+                continue
+            matched = [(i, t) for i, t in matched if region_core(region) in t]
+            if not matched:
+                drop("지역없음", name)
+                continue                               # 제도명이 나온 제목에 해당 지역이 없음
+        if any(_is_ended_title(t) for _i, t in matched):
+            drop("종료", name)
+            continue                                   # 맞은 근거 제목 중 하나라도 종료·마감이면 제외
         if any(s.matches(name) or norm(s.name) in norm(name) or norm(name) in norm(s.name)
                for s in [*seeds, *out]):
+            drop("중복", name)
+            continue
+        if len(out) >= MAX_DISCOVERED:
+            drop("상한", name)
             continue
         group = (d.group or "").strip() if d.scope != "전국" else ""
         if d.scope != "전국" and (not group or len(group) > 25):
             group = name
         similar = (d.similar_existing or "").strip() if d.scope != "전국" else ""
-        out.append(Seed(name, query, (), d.category, (), discovered=True, news_titles=tuple(refs[:3]),
+        news_matched = [t for i, t in matched if i < news_count]
+        if news_matched:
+            discovered_from = "news"
+            evidence = tuple(dict.fromkeys(news_matched))[:3]
+        else:
+            discovered_from = "official"
+            evidence = tuple(dict.fromkeys(t for _i, t in matched))[:3]
+        out.append(Seed(name, query, (), d.category, (), discovered=True, news_titles=evidence,
                         scope=d.scope, region=region, field=d.field, agency=d.agency.strip()[:40],
-                        group=group, compare_with=(similar,) if similar else ()))
-        if len(out) >= MAX_DISCOVERED:
-            break
+                        group=group, compare_with=(similar,) if similar else (),
+                        discovered_from=discovered_from))
     return _group_regional(out)
 
 
@@ -409,11 +571,15 @@ def _group_regional(found: list[Seed]) -> list[Seed]:
             continue
         first = members[0]
         names = tuple(dict.fromkeys(m.name for m in members))
+        src = "official" if all(m.discovered_from == "official" for m in members) else "news"
+        src_members = members if src == "official" else [m for m in members if m.discovered_from != "official"]
+        evidence = tuple(dict.fromkeys(t for m in src_members for t in m.news_titles))[:3]
         out.append(Seed(f"{first.group} 지역별 비교", first.group, (), first.category, names, discovered=True,
-                        news_titles=tuple(t for m in members for t in m.news_titles)[:3],
+                        news_titles=evidence,
                         scope=first.scope, region=", ".join(regions), field=first.field,
                         agency=", ".join(dict.fromkeys(m.agency for m in members if m.agency)),
-                        group=first.group, compare_with=tuple(dict.fromkeys([*regions, *existing]))))
+                        group=first.group, compare_with=tuple(dict.fromkeys([*regions, *existing])),
+                        discovered_from=src))
     return out
 
 
@@ -424,14 +590,30 @@ class TopicWriter:
     def __init__(self, generator: Any) -> None:
         self.gen = generator
 
-    def discover(self, titles: Sequence[str], seeds: Sequence[Seed], existing: Sequence[str] = ()) -> list[Seed]:
+    def discover(
+        self,
+        titles: Sequence[str],
+        seeds: Sequence[Seed],
+        existing: Sequence[str] = (),
+        official_titles: Sequence[str] = (),
+        stats: FindStats | None = None,
+    ) -> list[Seed]:
         """existing: 이미 쓴(쓰는 중인) 글 주제. 이름이 달라도 같은 제도인지 AI가 함께 본다(같은 호출)."""
-        if not titles:
+        if not titles and not official_titles:
             return []
         raw, _model = self.gen._call_with_retry(
-            build_discover_prompt(titles, [s.name for s in seeds], existing),
+            build_discover_prompt(titles, [s.name for s in seeds], existing, official_titles),
             schema=DiscoveredList, system=DISCOVER_SYSTEM, flex=False)
-        return validate_discovered(DiscoveredList.model_validate_json(raw).items, titles, seeds)
+        items = DiscoveredList.model_validate_json(raw).items
+        if stats is not None:
+            stats.ai_picked = len(items)
+        found = validate_discovered(
+            items, titles, seeds, official_titles=official_titles,
+            drops=stats.validate_drops if stats is not None else None,
+        )
+        if stats is not None:
+            stats.validated = len(found)
+        return found
 
     def phrase(self, items: Sequence[Candidate]) -> dict[str, str]:
         if not items:
@@ -448,11 +630,13 @@ class _Budget:
 
     def __init__(self, max_calls: int, seconds: float, clock: Callable[[], float]) -> None:
         self.max_calls, self.clock = max_calls, clock
-        self.deadline = clock() + seconds
+        self.start = clock()
+        self.deadline = self.start + seconds
         self.calls = 0
 
-    def ok(self) -> bool:
-        return self.calls < self.max_calls and self.clock() < self.deadline
+    def ok(self, deadline: float | None = None) -> bool:
+        limit = self.deadline if deadline is None else min(self.deadline, deadline)
+        return self.calls < self.max_calls and self.clock() < limit
 
     def use(self) -> None:
         self.calls += 1
@@ -505,8 +689,9 @@ def measure_interest(search: NaverSearch, queries: Sequence[str], today: date,
     return out
 
 
-def _search(budget: _Budget, fn: Callable[..., list[SearchHit]], *args, **kw) -> list[SearchHit] | None:
-    if not budget.ok():
+def _search(budget: _Budget, fn: Callable[..., list[SearchHit]], *args,
+            deadline: float | None = None, **kw) -> list[SearchHit] | None:
+    if not budget.ok(deadline):
         return None
     budget.use()
     try:
@@ -521,22 +706,115 @@ def _official(hits: Sequence[SearchHit]) -> list[SearchHit]:
     return [h for h in hits if h.url in keep]
 
 
-def recent_headlines(search: NaverSearch, today: date, budget: _Budget) -> list[str]:
-    titles: list[str] = []
+# 붙어 쓴 수량(2000만원·2020명·2020개)과 띄어 쓴 단독 단위(2020 개)만 제외('2025 개인사업자'는 연도로 인식)
+_UNIT_ATTACHED = r"(?:원|만|억|천|명|가구|세대|건|개|호|회|%|km|m(?![A-Za-z])|\d)"
+_UNIT_SPACED = r"(?:원|만\s*원|억\s*원|천\s*원|명|가구|세대|건|개|호|회|%|km|m)(?![가-힣A-Za-z0-9])"
+_TITLE_YEAR = re.compile(rf"(?<!\d)(19\d{{2}}|20\d{{2}})(?!{_UNIT_ATTACHED}|\s+{_UNIT_SPACED})", re.IGNORECASE)
+
+
+def is_past_year_only(title: str, current_year: int) -> bool:
+    """제목에 연도가 있는데 모두 지난 연도뿐이면 True(연도가 없으면 False)."""
+    years = [int(y) for y in _TITLE_YEAR.findall(title or "")]
+    return bool(years) and all(y < current_year for y in years)
+
+
+def _turn_index(today: date, slot: int = 0) -> int:
+    """날짜와 오전(0)/오후(1) 회차로 결정적 순번을 만든다."""
+    return today.toordinal() * 2 + (slot % 2)
+
+
+def news_discovery_queries(today: date, slot: int = 0) -> list[str]:
+    """기본 7개 + 분야별 순환 10개(날짜·회차별 결정적 회전)."""
+    turn = _turn_index(today, slot)
+    extra = [group[turn % len(group)] for group in ROTATING_NEWS_QUERY_GROUPS]
+    return [*DISCOVERY_QUERIES, *extra]
+
+
+def official_discovery_queries(today: date, slot: int = 0) -> list[str]:
+    """공식 사이트 웹검색 질의 6개(날짜·회차별 결정적 회전)."""
+    turn = _turn_index(today, slot)
+    n = len(OFFICIAL_DISCOVERY_QUERIES)
+    start = (turn * OFFICIAL_QUERIES_PER_TURN) % n
+    return [OFFICIAL_DISCOVERY_QUERIES[(start + i) % n] for i in range(OFFICIAL_QUERIES_PER_TURN)]
+
+
+def _round_robin(buckets: Sequence[Sequence[str]], limit: int) -> list[str]:
+    """질의별 결과를 번갈아 담아 뒤쪽 질의도 몫을 갖게 한다(중복 제거)."""
+    out: list[str] = []
+    seen: set[str] = set()
+    iters = [iter(b) for b in buckets]
+    while iters and len(out) < limit:
+        next_iters = []
+        for it in iters:
+            if len(out) >= limit:
+                break
+            for title in it:
+                if title not in seen:
+                    seen.add(title)
+                    out.append(title)
+                    next_iters.append(it)
+                    break
+        iters = next_iters
+    return out
+
+
+def recent_headlines(
+    search: NaverSearch,
+    today: date,
+    budget: _Budget,
+    slot: int = 0,
+    deadline: float | None = None,
+    skipped: list[int] | None = None,
+) -> list[str]:
+    buckets: list[list[str]] = []
     since = today - timedelta(days=NEWS_DAYS)
-    for q in DISCOVERY_QUERIES:
-        hits = _search(budget, search.news, q, display=20)
-        for h in hits or []:
+    queries = news_discovery_queries(today, slot)
+    for idx, q in enumerate(queries):
+        hits = _search(budget, search.news, q, display=20, deadline=deadline)
+        if hits is None:
+            if skipped is not None:
+                skipped[0] += len(queries) - idx
+            break
+        bucket: list[str] = []
+        for h in hits:
             d = _news_date(h)
             if d is not None and d < since:
                 continue
-            if h.title and h.title not in titles:
-                titles.append(h.title)
-    return titles[:80]
+            if h.title and h.title not in bucket:
+                bucket.append(h.title)
+        buckets.append(bucket)
+    return _round_robin(buckets, MAX_NEWS_TITLES)
+
+
+def recent_official_titles(
+    search: NaverSearch,
+    today: date,
+    budget: _Budget,
+    slot: int = 0,
+    deadline: float | None = None,
+    skipped: list[int] | None = None,
+) -> list[str]:
+    """공식 사이트 웹검색 결과에서 지난 연도 전용 공고를 뺀 제목을 고르게 모은다."""
+    buckets: list[list[str]] = []
+    queries = official_discovery_queries(today, slot)
+    for idx, q in enumerate(queries):
+        hits = _search(budget, search.web, q, display=30, deadline=deadline)
+        if hits is None:
+            if skipped is not None:
+                skipped[0] += len(queries) - idx
+            break
+        bucket: list[str] = []
+        for h in _official(hits):
+            if not h.title or is_past_year_only(h.title, today.year):
+                continue
+            if h.title not in bucket:
+                bucket.append(h.title)
+        buckets.append(bucket)
+    return _round_robin(buckets, MAX_OFFICIAL_TITLES)
 
 
 def assess(seed: Seed, written: Sequence[Written], search: NaverSearch, today: date,
-           budget: _Budget) -> Candidate | None | Literal[False]:
+           budget: _Budget, drops: dict[str, list[str]] | None = None) -> Candidate | None | Literal[False]:
     """후보 하나를 판정한다. None=제외, False=시간·호출 한도로 확인 못 함."""
     mine = [w for w in written if norm(w.name) == norm(seed.name)]
     latest = max(mine, key=lambda w: (w.year, w.written_on)) if mine else None
@@ -567,12 +845,16 @@ def assess(seed: Seed, written: Sequence[Written], search: NaverSearch, today: d
                    and not any(w in h.title for w in TALK_WORDS) and not is_local_news(h.title)
                    and (_news_date(h) or date.min) > latest.written_on]
         if len(changed) < MIN_CHANGE_NEWS or latest.post_id is None:
+            if drops is not None:
+                drops.setdefault("기작성", []).append(seed.name)
             return None
         c = Candidate(seed, kind, year, written=latest, news_titles=[h.title for h in changed[:3]])
         c.reasons.append("글 쓴 뒤 변경 소식이 뉴스에 나옴(바뀌었는지 확인 필요)")
         return c
 
-    if seed.discovered and ended_news(seed, news):
+    if seed.discovered and (ended_news(seed, news) or any(_is_ended_title(t) for t in seed.news_titles)):
+        if drops is not None:
+            drops.setdefault("종료", []).append(seed.name)
         return None                                    # 신청 기간이 끝난 제도는 제외(사용자 결정)
     look = seed.group if seed.compare_with else seed.name      # 비교 후보는 제도 종류로 찾는다
     hits = _search(budget, search.web, f"{year}년 {look}", display=30)
@@ -580,6 +862,8 @@ def assess(seed: Seed, written: Sequence[Written], search: NaverSearch, today: d
         return False
     official = _official(hits)
     if not official:
+        if drops is not None:
+            drops.setdefault("공식근거없음", []).append(seed.name)
         return None                                    # 공식 근거 없음
     c = Candidate(seed, kind, year, [h.url for h in official[:5]],
                   news_titles=list(seed.news_titles))
@@ -597,10 +881,14 @@ def is_reform_news(text: str, year: int) -> bool:
     return any(w in text for w in when) and any(r in text for r in REFORM_WORDS)
 
 
+def _is_ended_title(title: str) -> bool:
+    """제목에 종료·마감 표현이 있고 '마감 임박·연장' 등 아직 신청 가능한 표현이 없으면 True."""
+    return any(w in title for w in END_WORDS) and not any(w in title for w in OPEN_WORDS)
+
+
 def ended_news(seed: Seed, news: Sequence[SearchHit]) -> bool:
     """최근 뉴스 제목에 이 제도의 종료·마감 소식이 있나('마감 임박'·'연장'처럼 아직 신청 가능한 표현은 뺀다)."""
-    return any(seed.matches(h.title) and any(w in h.title for w in END_WORDS)
-               and not any(w in h.title for w in OPEN_WORDS) for h in news)
+    return any(seed.matches(h.title) and _is_ended_title(h.title) for h in news)
 
 
 def _news_flags(c: Candidate, news: Sequence[SearchHit]) -> None:
@@ -669,22 +957,43 @@ def find_candidates(
     clock: Callable[[], float] = time.monotonic,
     discover: bool = True,
     existing: Sequence[str] = (),
+    slot: int = 0,
 ) -> FindResult:
     """주제 후보를 고른다. skip_keys: 최근에 보냈지만 안 고른 후보 key(잠시 쉼).
-    discover=False: 뉴스에서 새 제도 찾기를 건너뛰고 기본 목록만 본다(자동 등록용, 주제 문장 다듬기는 함)."""
+    discover=False: 뉴스·공식 사이트에서 새 제도 찾기를 건너뛰고 기본 목록만 본다."""
     today = today or date.today()
     budget = _Budget(max_calls, seconds, clock)
     notes: list[str] = []
+    stats = FindStats()
     skip = set(skip_keys)
 
     pool = list(seeds)
     if writer is not None and discover:
-        titles = recent_headlines(search, today, budget)
+        # 탐색 검색은 전체 시간의 1/3까지만 써서 기본 목록 판정 시간을 남긴다
+        discover_deadline = budget.start + seconds / 3
+        skipped = [0]
+        titles = recent_headlines(search, today, budget, slot=slot, deadline=discover_deadline, skipped=skipped)
+        news_set = set(titles)
+        official_titles = [
+            t for t in recent_official_titles(search, today, budget, slot=slot,
+                                              deadline=discover_deadline, skipped=skipped)
+            if t not in news_set
+        ]
+        stats.news_titles = len(titles)
+        stats.official_titles = len(official_titles)
+        stats.discover_skipped = skipped[0]
         try:
-            found = writer.discover(titles, seeds, existing)
+            found = writer.discover(titles, seeds, existing, official_titles=official_titles, stats=stats)
             pool += found
             if found:
-                notes.append(f"뉴스에서 새 제도 {len(found)}개 발견")
+                n_off = sum(s.discovered_from == "official" for s in found)
+                n_news = len(found) - n_off
+                if n_off and n_news:
+                    notes.append(f"뉴스·공식 사이트에서 새 제도 {len(found)}개 발견(뉴스 {n_news}, 공식 {n_off})")
+                elif n_off:
+                    notes.append(f"공식 사이트에서 새 제도 {n_off}개 발견")
+                else:
+                    notes.append(f"뉴스에서 새 제도 {n_news}개 발견")
         except Exception as exc:  # noqa: BLE001 - 새 제도 찾기 실패해도 기본 목록으로 계속
             log.warning("새 제도 찾기 실패: %s", exc)
             notes.append("뉴스에서 새 제도 찾기는 실패해 기본 목록만 봄")
@@ -695,12 +1004,25 @@ def find_candidates(
     cands: list[Candidate] = []
     unchecked = 0
     for seed in pool:
-        got = assess(seed, written, search, today, budget)
+        drop_buf: dict[str, list[str]] = {}
+        got = assess(seed, written, search, today, budget, drops=drop_buf)
         if got is False:
             unchecked += 1
+            if seed.discovered:
+                stats.assess_drops.setdefault("한도초과", []).append(seed.name)
             continue
-        if got is not None and got.key not in skip:
-            cands.append(got)
+        if got is None:
+            for reason, names in drop_buf.items():
+                if reason == "기작성" and not seed.discovered:
+                    stats.written_skipped += len(names)
+                else:
+                    stats.assess_drops.setdefault(reason, []).extend(names)
+            continue
+        if got.key in skip:
+            stats.assess_drops.setdefault("쉬는후보", []).append(seed.name)
+            continue
+        cands.append(got)
+    stats.unchecked = unchecked
     if unchecked:
         notes.append(f"시간·호출 한도로 {unchecked}개 제도는 확인 못 함")
 
@@ -709,6 +1031,7 @@ def find_candidates(
         val, seasonal = interest.get(c.seed.query, (None, False))
         if c.seed.scope == "시군구" and not c.seed.compare_with and (val or 0) < LOCAL_MIN_INTEREST:
             cands.remove(c)                            # 시·군·구 제도는 검색이 어느 정도 있을 때만
+            stats.assess_drops.setdefault("관심도부족", []).append(c.seed.name)
             continue
         c.interest = val
         c.trend_season = seasonal
@@ -720,7 +1043,8 @@ def find_candidates(
         if c.in_season:
             c.reasons.insert(0, "신청·납부 시기")
         if c.seed.discovered:
-            c.reasons.insert(0, "최근 뉴스에 나온 제도" + (f"({c.seed.region})" if c.seed.is_regional else ""))
+            label = "공식 사이트에서 찾은 제도" if c.seed.discovered_from == "official" else "최근 뉴스에 나온 제도"
+            c.reasons.insert(0, label + (f"({c.seed.region})" if c.seed.is_regional else ""))
         if c.seed.compare_with:
             c.warnings.insert(0, f"지역별 비교 글 후보(같은 종류: {', '.join(c.seed.compare_with)[:80]}) — "
                                  "자동 등록하지 않음. 지역마다 따로 쓰지 말고 이 한 편으로 묶기")
@@ -746,4 +1070,5 @@ def find_candidates(
         if c.kind == "new" and today.month >= NEXT_YEAR_FROM_MONTH:
             # 연말엔 다음 해 신청분이 섞여 '올해 연도'가 오해를 부름(국가장학금 사례) → 연도를 뺀다
             c.topic = re.sub(r"\s*20\d\d년\s*", " ", c.topic).strip()
-    return FindResult(chosen, notes, budget.calls)
+    log.info("%s", stats.log_line(len(chosen)))
+    return FindResult(chosen, notes, budget.calls, summary=stats.short_summary(), stats=stats)

@@ -192,6 +192,27 @@ def test_remembered_seed_candidate_keeps_news_origin():
     assert o["news"] is True and o["field"] == "주거" and o["region"] == "서울"
 
 
+def test_official_discovered_origin_goes_through_news_gate_with_official_prompt(conn):
+    from src.topic_finder import Seed
+    from src.topic_store import origin_of
+    sd = Seed("청년이사지원", "청년이사지원", discovered=True, discovered_from="official",
+              scope="광역", region="서울시", field="기본", agency="서울시",
+              news_titles=("2026년 서울시 청년이사지원 안내",))
+    o = origin_of(type("C", (), {"seed": sd})())
+    assert o["news"] is True and o["source"] == "official"
+    assert news_gate.origin({"checkpoint": {"topic_origin": {"source": "official", "name": "청년이사지원"}}}) is not None
+    job_cp = {**cp(), "topic_origin": o}
+    assert news_gate.hold({"checkpoint": job_cp}, NOW) is True
+    seen_prompts = []
+    ch = Checker(lambda: True, lambda p: (seen_prompts.append(p), Verdict(exists=True, open_now=True, reason="확인"))[1],
+                 lambda p: Verdict(exists=True, open_now=True, reason="확인"))
+    gate = news_gate.evaluate(conn, "서울시 청년이사지원 신청 방법", job_cp, ch, NOW)
+    assert gate["ok"] is True
+    assert "공식 사이트에서 찾은 제도" in seen_prompts[0]
+    assert "근거 공식 사이트 제목: 2026년 서울시 청년이사지원 안내" in seen_prompts[0]
+    assert "근거 뉴스 제목" not in seen_prompts[0]
+
+
 # ---------- 실행기·아침 자동 발행 연결 ----------
 
 def test_orchestrator_holds_news_job_and_shows_reason(env, tmp_path):  # noqa: F811

@@ -87,6 +87,12 @@ def run_batch(deps: TopicDeps, kind: str, today: date | None = None,
         _RUN_LOCK.release()
 
 
+def _discovery_slot(now: datetime | None) -> int:
+    """한국 시간 기준 오전(0)·오후(1) 회차 번호."""
+    kst = (now or datetime.now(timezone.utc)).astimezone(topic_store.KST)
+    return 0 if kst.hour < AUTO_HOURS[1] else 1
+
+
 def _run_batch(deps: TopicDeps, kind: str, today: date | None, now: datetime | None,
                reserved: int | None) -> str:
     settings = deps.settings
@@ -105,11 +111,12 @@ def _run_batch(deps: TopicDeps, kind: str, today: date | None, now: datetime | N
             writer = TopicWriter(deps.generator) if deps.generator is not None else None
             result = deps.finder(deps.search, writer, seeds, written, today=today,
                                  skip_keys=topic_store.recent_skip_keys(store, now=now),
-                                 existing=_existing_topics(jobs))
+                                 existing=_existing_topics(jobs), slot=_discovery_slot(now))
             ids = topic_store.add_candidates(store, batch_id, result.candidates, now=now)
             links = {j["post_id"]: j.get("post_url") or "" for j in jobs if j.get("post_id")}
             lines = [TopicLine(cid, c.kind, c.topic, c.seed.category, c.interest, c.reasons, c.warnings,
-                               c.official_hosts, c.news_titles,
+                               c.official_hosts,
+                               [] if c.seed.discovered_from == "official" else c.news_titles,
                                links.get(c.written.post_id, "") if c.written else "")
                      for cid, c in zip(ids, result.candidates)]
             left = max(0, topic_store.MORE_PER_DAY - topic_store.more_count_today(store, now=now))
@@ -117,7 +124,7 @@ def _run_batch(deps: TopicDeps, kind: str, today: date | None, now: datetime | N
             sending = True     # 여기부터 난 오류는 메시지가 갔을 수도 있음
             msg_id = deps.telegram.send_topic_candidates(
                 HEADERS.get(kind, HEADERS["manual"]), lines, [*result.notes, _queue_note(jobs)], batch_id, left)
-            topic_store.finish_batch(store, batch_id, msg_id, now=now)
+            topic_store.finish_batch(store, batch_id, msg_id, now=now, note=(result.summary[:500] or None))
             return f"후보 {len(lines)}개를 보냈습니다"
         except Exception as exc:
             log.exception("주제 후보 회차 %s 실패", batch_id)
@@ -380,7 +387,7 @@ def _auto_register(deps: TopicDeps, store: sqlite3.Connection, jobs_conn: sqlite
     # 쉬는 후보(보냈는데 안 고른 것)도 본다: 사람이 안 눌렀다고 빼면 좋은 주제가 3주씩 빠지고 목록이 금방 바닥난다.
     # 자동으로 넣은 뒤 월요일 메시지에서 같은 주제를 누르면 _job_for_same_topic이 막는다.
     result = deps.finder(deps.search, writer, seeds, written, today=now.astimezone(topic_store.KST).date(),
-                         skip_keys=(), existing=_existing_topics(jobs))
+                         skip_keys=(), existing=_existing_topics(jobs), slot=_discovery_slot(now))
     picks = [c for c in result.candidates if c.kind != "update" and not c.seed.compare_with]
     pending = _pending(jobs_conn)                     # 찾는 1~2분 사이 버튼으로 등록했을 수 있어 다시 셈
     need = min(need, AUTO_TARGET - pending)
@@ -396,8 +403,14 @@ def _auto_register(deps: TopicDeps, store: sqlite3.Connection, jobs_conn: sqlite
             log.info("자동 등록 건너뜀(후보 %s): %s", cid, why)
             continue
         origin = (cand.get("info") or {}).get("origin")
-        done.append(f"- 작업 {job_id}번: {cand['topic']}" + (" (뉴스에서 찾은 제도: 발행 전 추가 확인)" if origin else ""))
-    topic_store.finish_batch(store, batch_id, None, now=now, note=f"자동 등록 {len(done)}편")
+        if origin:
+            label = "공식 사이트에서 찾은 제도" if origin.get("source") == "official" else "뉴스에서 찾은 제도"
+            tag = f" ({label}: 발행 전 추가 확인)"
+        else:
+            tag = ""
+        done.append(f"- 작업 {job_id}번: {cand['topic']}{tag}")
+    tail = f" | {result.summary}" if result.summary else ""
+    topic_store.finish_batch(store, batch_id, None, now=now, note=f"자동 등록 {len(done)}편{tail}"[:500])
     if done:
         _send(deps, f"[주제 자동 등록] 대기 글이 {pending}편으로 줄어 {len(done)}편을 글쓰기 대기열에 넣었습니다.\n"
                     + "\n".join(done)
@@ -408,9 +421,11 @@ def _auto_register(deps: TopicDeps, store: sqlite3.Connection, jobs_conn: sqlite
     # '못 찾음' 알림은 하루 한 번만(사용자 결정). 오늘 이미 보냈으면 기록만 남긴다
     told = any(NOT_FOUND_NOTE in (b.get("error") or "") for b in topic_store.auto_batches_today(store, now)
                if b["id"] != batch_id)
-    topic_store.finish_batch(store, batch_id, None, now=now, note=f"자동 등록 0편({NOT_FOUND_NOTE})")
+    topic_store.finish_batch(store, batch_id, None, now=now,
+                             note=f"자동 등록 0편({NOT_FOUND_NOTE}){tail}"[:500])
     if told:
         return "자동 등록할 후보 없음(오늘 이미 알림)"
+    extra = f"\n요약: {result.summary}" if result.summary else ""
     _send(deps, f"[주제 자동 등록] 대기 글이 {pending}편인데 자동으로 넣을 만한 주제를 찾지 못했습니다. "
-                "월요일 후보 메시지에서 직접 등록하거나 [새 후보 더 받기]를 눌러 주세요.")
+                "월요일 후보 메시지에서 직접 등록하거나 [새 후보 더 받기]를 눌러 주세요." + extra)
     return "자동 등록할 후보 없음"

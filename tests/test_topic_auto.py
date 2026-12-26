@@ -252,3 +252,47 @@ def test_need_is_recounted_after_search(env):
     env.deps.finder = slow
     assert auto_register_if_due(env.deps, now=AM9) == "자동 등록 1편"
     assert "7편으로 줄어" in env.tg.texts[-1]
+
+
+def test_no_candidates_appends_summary_and_keeps_daily_once_notification(env):
+    from src.topic_finder import FindResult
+    summary = "뉴스 90·공식 24 / AI 3 / 검사탈락 2(중복 2) / 판정탈락 1(종료 1)"
+
+    def empty_finder(search, writer, seeds, written, today=None, skip_keys=(), **kw):
+        env.calls.append(kw)
+        return FindResult([], ["기준을 넘은 후보가 0개뿐"], 23, summary=summary)
+
+    env.deps.finder = empty_finder
+    assert auto_register_if_due(env.deps, now=AM9) == "자동 등록할 후보 없음"
+    assert env.calls[-1]["slot"] == 0
+    assert f"\n요약: {summary}" in env.tg.texts[-1]
+    batches = topic_store.auto_batches_today(store(env), AM9)
+    assert topic_service.NOT_FOUND_NOTE in batches[-1]["error"] and summary in batches[-1]["error"]
+
+    # 오후 회차도 0편: slot=1로 돌고 요약은 장부에 남기되 텔레그램 알림은 하루 한 번 유지
+    pm = AM9 + timedelta(hours=6)
+    assert auto_register_if_due(env.deps, now=pm) == "자동 등록할 후보 없음(오늘 이미 알림)"
+    assert env.calls[-1]["slot"] == 1
+    assert len(env.tg.texts) == 1
+    batches = topic_store.auto_batches_today(store(env), pm)
+    assert len(batches) == 2 and all(topic_service.NOT_FOUND_NOTE in b["error"] and summary in b["error"] for b in batches)
+
+
+def test_registers_official_discovered_topic_for_news_gate_without_summary_in_telegram(env):
+    from src import news_gate
+    from src.topic_finder import FindResult
+    off = cand("청년이사지원")
+    off.seed = Seed("청년이사지원", "청년이사지원", (), "지원금", discovered=True, discovered_from="official",
+                    scope="광역", region="서울시", field="주거", agency="서울시",
+                    news_titles=("2026년 서울시 청년이사지원 안내",))
+    summary = "뉴스 40·공식 20 / AI 1 / 검사탈락 0 / 판정탈락 0"
+    env.deps.finder = lambda *a, **k: FindResult([off], [], 25, summary=summary)
+    assert auto_register_if_due(env.deps, now=AM9) == "자동 등록 1편"
+    job = db.get_job(env.jobs, 1)
+    origin = news_gate.origin(job)
+    assert origin is not None and origin["news"] is True and origin["source"] == "official"
+    assert news_gate.hold(job) is True
+    assert "공식 사이트에서 찾은 제도: 발행 전 추가 확인" in env.tg.texts[-1]
+    assert "요약:" not in env.tg.texts[-1]                      # 0편일 때만 텔레그램 요약 추가
+    batch = topic_store.auto_batches_today(store(env), AM9)[-1]
+    assert "자동 등록 1편" in batch["error"] and summary in batch["error"]

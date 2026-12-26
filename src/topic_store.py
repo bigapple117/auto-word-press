@@ -150,10 +150,13 @@ def add_candidates(conn: sqlite3.Connection, batch_id: int, cands: Sequence[Cand
     conn.execute("BEGIN IMMEDIATE")
     try:
         for c in cands:
+            is_off = c.seed.discovered_from == "official"
             info = {"reasons": c.reasons, "warnings": c.warnings, "hosts": c.official_hosts[:4],
-                    "news": c.news_titles[:2], "interest": c.interest,
+                    "news": [] if is_off else c.news_titles[:2], "interest": c.interest,
                     "post_id": c.written.post_id if c.written else None,
                     "written_year": c.written.year if c.written else None}
+            if is_off and c.news_titles:
+                info["official_titles"] = c.news_titles[:2]
             if c.seed.discovered or c.seed.remembered:   # 뉴스 주제: 작업에 넘겨 발행 전 추가 확인(news_gate)·지역 태그·목록 자동 추가에 쓴다
                 info["origin"] = origin_of(c)
             cur = conn.execute(
@@ -171,8 +174,9 @@ def add_candidates(conn: sqlite3.Connection, batch_id: int, cands: Sequence[Cand
 
 def origin_of(c: Candidate) -> dict[str, Any]:
     sd = c.seed
-    return {"news": True, "name": sd.name, "query": sd.query, "category": sd.category, "scope": sd.scope,
-            "region": sd.region, "field": sd.field, "agency": sd.agency, "group": sd.group,
+    source = sd.discovered_from or ("news" if sd.discovered else "remembered")
+    return {"news": True, "source": source, "name": sd.name, "query": sd.query, "category": sd.category,
+            "scope": sd.scope, "region": sd.region, "field": sd.field, "agency": sd.agency, "group": sd.group,
             "compare_with": list(sd.compare_with), "news_titles": list(sd.news_titles)[:3]}
 
 

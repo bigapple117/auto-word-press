@@ -71,12 +71,12 @@ VERDICT_SCHEMA = {
 
 
 def origin(job_or_cp: dict[str, Any] | None) -> dict[str, Any] | None:
-    """작업(또는 체크포인트)의 뉴스 주제 출처. 뉴스 주제가 아니면 None."""
+    """작업(또는 체크포인트)의 발굴 주제(뉴스·공식 사이트) 출처. 일반 기본 목록이면 None."""
     if not job_or_cp:
         return None
     cp = job_or_cp.get("checkpoint", job_or_cp)
     o = (cp or {}).get("topic_origin")
-    return o if isinstance(o, dict) and o.get("news") else None
+    return o if isinstance(o, dict) and (o.get("news") or o.get("source") == "official") else None
 
 
 def region_tags(cp: dict[str, Any]) -> list[str]:
@@ -124,8 +124,12 @@ def build_prompt(topic: str, o: dict[str, Any], content: dict[str, Any], sources
         used += len(text)
         parts.append(f"[{s.get('id')}] {s.get('title')} ({s.get('url')})\n{text}")
     where = "전국" if o.get("scope", "전국") == "전국" else f"{o.get('scope')} {o.get('region')}"
+    from_official = o.get("source") == "official"
+    src_label = "공식 사이트에서 찾은 제도" if from_official else "뉴스에서 찾은 제도"
+    ref_label = "근거 공식 사이트 제목" if from_official else "근거 뉴스 제목"
+    refs = " | ".join(o.get("news_titles") or []) or "(없음)"
     prompt = (
-        "너는 한국 생활 정보 블로그의 발행 전 검증자다. 다른 AI가 뉴스에서 찾은 제도로 쓴 글이 있다.\n"
+        f"너는 한국 생활 정보 블로그의 발행 전 검증자다. 다른 AI가 {src_label}로 쓴 글이 있다.\n"
         f"오늘은 {today}(한국 시간)이다. 아래 두 가지를 판단해 JSON 하나로만 답하라.\n"
         "- exists: 이 제도가 정부·지자체·공공기관이 실제로 운영하는 제도인가(광고·민간 상품·검토 단계 아님)\n"
         "- open_now: 오늘 기준으로 신청(또는 혜택 받기)이 가능한가. 신청 기간이 끝났거나, 아직 시작 전인데 "
@@ -133,7 +137,7 @@ def build_prompt(topic: str, o: dict[str, Any], content: dict[str, Any], sources
         "- reason: 판단 근거 한두 문장(공식 출처가 있으면 함께)\n"
         "가능하면 공식 사이트를 직접 확인하라. 아래 자료와 글은 참고이며, 확실하지 않으면 false로 답하라.\n\n"
         f"주제: {topic}\n제도: {o.get('name')} / 범위: {where} / 주관 기관: {o.get('agency') or '모름'}\n"
-        f"근거 뉴스 제목: {' | '.join(o.get('news_titles') or [])}\n\n"
+        f"{ref_label}: {refs}\n\n"
         "글(JSON):\n" + article + "\n\n자료:\n" + "\n\n".join(parts)
     )
     return prompt[:MAX_PROMPT_CHARS]

@@ -360,3 +360,22 @@ def test_register_again_still_calls_mark_so_failed_edit_can_recover(env):
     register(env.deps, env.jobs, action("register", cid), now=NOW)
     register(env.deps, env.jobs, action("register", cid), now=NOW)
     assert len(env.tg.marked) == 2                            # 건너뛸지는 텔레그램 쪽이 버튼을 보고 판단
+
+
+def test_official_discovered_candidate_is_not_labeled_as_news_in_batch_message(env):
+    off = Candidate(
+        Seed("청년이사지원", "청년이사지원", (), "지원금", discovered=True, discovered_from="official",
+             news_titles=("2026년 청년이사지원 공고",)),
+        "new", 2026, ["https://www.bokjiro.go.kr/a"], 100.0,
+        reasons=["공식 사이트에서 찾은 제도"], news_titles=["2026년 청년이사지원 공고"],
+    )
+    off.topic = "청년이사지원 신청 대상과 방법"
+    env.found["cands"] = [off]
+    run_batch(env.deps, "weekly", now=NOW)
+    line = env.tg.sent[0][1][0]
+    assert list(line.news) == []                              # 텔레그램에서 '뉴스:'로 오표기되지 않게 비움
+    assert line.reasons == ["공식 사이트에서 찾은 제도"]
+    saved = topic_store.get_candidate(store(env), line.cand_id)
+    assert saved["info"]["news"] == []
+    assert saved["info"]["official_titles"] == ["2026년 청년이사지원 공고"]
+    assert saved["info"]["origin"]["news_titles"] == ["2026년 청년이사지원 공고"]
