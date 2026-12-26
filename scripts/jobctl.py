@@ -7,6 +7,7 @@
   .venv/bin/python scripts/jobctl.py cancel 번호
   .venv/bin/python scripts/jobctl.py once            # 대기 작업 하나만 처리(버튼 수신 없음)
   .venv/bin/python scripts/jobctl.py run             # 상시 실행(작업 처리 + 텔레그램 버튼 수신)
+  .venv/bin/python scripts/jobctl.py youtube [번호 ...] [--not-before YYYY-MM-DD] [--first]
 """
 from __future__ import annotations
 
@@ -77,6 +78,11 @@ def main() -> int:
         sub.add_parser(name).add_argument("job_id", type=int)
     sub.add_parser("once")
     sub.add_parser("run")
+    yt = sub.add_parser("youtube", help="유튜브 쇼츠 업로드 대기열 조회·등록")
+    yt.add_argument("job_ids", nargs="*", type=int, metavar="번호")
+    yt.add_argument("--not-before", default=None, metavar="YYYY-MM-DD",
+                    help="이 날짜(한국 시간) 전에는 올리지 않음")
+    yt.add_argument("--first", action="store_true", help="기존 대기 작업보다 먼저 올림")
     args = ap.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     for noisy in ("httpx", "google_genai", "urllib3"):
@@ -167,6 +173,35 @@ def _run(args, settings, conn) -> int:
     elif args.cmd == "cancel":
         db.set_status(conn, args.job_id, "canceled")
         print(f"작업 {args.job_id}번을 취소했습니다")
+    elif args.cmd == "youtube":
+        if not args.job_ids:
+            if args.not_before is not None or args.first:
+                print("작업 번호를 함께 적어 주세요")
+                return 1
+            rows = db.list_youtube_jobs(conn)
+            if not rows:
+                print("유튜브 업로드 기록이 없습니다")
+                return 0
+            rows.sort(key=lambda j: (
+                0 if (j["checkpoint"].get("youtube") or {}).get("state") == "queued" else 1,
+                float((j["checkpoint"].get("youtube") or {}).get("at") or 0)
+                if (j["checkpoint"].get("youtube") or {}).get("state") == "queued" else j["id"],
+                j["id"],
+            ))
+            for j in rows:
+                yt_st = j["checkpoint"].get("youtube") or {}
+                nb = str(yt_st.get("not_before") or "-")
+                title = (j.get("title") or j.get("topic") or "")
+                print(f"{j['id']:>4}  {yt_st.get('state', '-'):<10}  {nb:<10}  {title}")
+            return 0
+        try:
+            queued = db.queue_youtube_jobs(conn, args.job_ids, not_before=args.not_before, first=args.first)
+        except db.JobError as exc:
+            print(f"오류: {exc}")
+            return 1
+        note = f" (not_before={args.not_before})" if args.not_before else ""
+        head = " [맨 앞]" if args.first else ""
+        print(f"유튜브 대기열 등록·갱신 완료: {', '.join(str(i) for i in queued)}{head}{note}")
     elif args.cmd in ("once", "run"):
         from src.orchestrator import Orchestrator, run_forever, single_instance
         from src.pipeline import Services

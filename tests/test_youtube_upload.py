@@ -18,8 +18,9 @@ class Resp:
 
 
 class Sess:
-    def __init__(self, start, done):
-        self.start, self.done, self.posts, self.puts = start, done, [], []
+    def __init__(self, start=None, done=None, get_resp=None):
+        self.start, self.done, self.get_resp = start, done, get_resp
+        self.posts, self.puts, self.gets = [], [], []
 
     def post(self, url, **kw):
         self.posts.append((url, kw))
@@ -30,6 +31,12 @@ class Sess:
         if isinstance(self.done, Exception):
             raise self.done
         return self.done
+
+    def get(self, url, **kw):
+        self.gets.append((url, kw))
+        if isinstance(self.get_resp, Exception):
+            raise self.get_resp
+        return self.get_resp
 
 
 S = UploadSettings("27", True)
@@ -108,3 +115,55 @@ def test_transient_refresh_error_keeps_token(tmp_path, monkeypatch):
     with pytest.raises(yu.YouTubeError):
         yu.load_credentials(tok)
     assert tok.exists()
+
+
+def test_privacy_status_reads_status_and_missing():
+    sess = Sess(get_resp=Resp(200, {"items": [{"id": "VID1", "status": {"privacyStatus": "public"}}]}))
+    assert YouTubeUploader(S, session=sess).privacy_status("VID1") == "public"
+    assert sess.gets[0][0].endswith("/videos") and sess.gets[0][1]["params"] == {"part": "status", "id": "VID1"}
+
+    priv = Sess(get_resp=Resp(200, {"items": [{"id": "VID2", "status": {"privacyStatus": "private"}}]}))
+    assert YouTubeUploader(S, session=priv).privacy_status("VID2") == "private"
+
+    missing = Sess(get_resp=Resp(200, {"items": []}))
+    assert YouTubeUploader(S, session=missing).privacy_status("GONE") is None
+
+
+@pytest.mark.parametrize("resp,msg", [
+    (Resp(403, {"error": {"errors": [{"reason": "quotaExceeded"}]}}), "quotaExceeded"),
+    (ConnectionError("끊김"), "연결 오류"),
+])
+def test_privacy_status_errors(resp, msg):
+    with pytest.raises(YouTubeError, match=msg):
+        YouTubeUploader(S, session=Sess(get_resp=resp)).privacy_status("VID1")
+
+
+def test_recent_videos_includes_published_at_and_raises_on_error():
+    class SeqSess:
+        def __init__(self, resps):
+            self.resps = list(resps)
+
+        def get(self, url, **kw):
+            r = self.resps.pop(0)
+            if isinstance(r, Exception):
+                raise r
+            return r
+
+    ch = Resp(200, {"items": [{"snippet": {"title": "잘체크"},
+                               "contentDetails": {"relatedPlaylists": {"uploads": "UU1"}}}]})
+    pl = Resp(200, {"items": [{"contentDetails": {"videoId": "VID1"}}]})
+    vids = Resp(200, {"items": [{
+        "id": "VID1",
+        "snippet": {"title": "쇼츠1", "publishedAt": "2026-12-26T09:15:30Z", "categoryId": "27"},
+        "status": {"privacyStatus": "private", "selfDeclaredMadeForKids": False, "containsSyntheticMedia": True},
+    }]})
+    out = YouTubeUploader(S, session=SeqSess([ch, pl, vids])).recent_videos()
+    assert len(out) == 1
+    assert out[0]["id"] == "VID1" and out[0]["publishedAt"] == "2026-12-26T09:15:30Z"
+    assert out[0]["privacyStatus"] == "private"
+
+    # playlistItems·videos 조회 오류는 빈 목록 대신 YouTubeError
+    with pytest.raises(YouTubeError, match="quotaExceeded"):
+        YouTubeUploader(S, session=SeqSess([ch, Resp(403, {"error": {"errors": [{"reason": "quotaExceeded"}]}})])).recent_videos()
+    with pytest.raises(YouTubeError, match="연결 오류"):
+        YouTubeUploader(S, session=SeqSess([ch, pl, ConnectionError("끊김")])).recent_videos()

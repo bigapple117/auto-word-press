@@ -21,6 +21,7 @@ import json
 import logging
 import math
 import random
+import re
 import shlex
 import socket
 import subprocess
@@ -319,13 +320,15 @@ class ClipUploader:
                 raise ClipError("AI 활용 설정을 켜지 못했습니다.")
 
 
-# ----- 순서·간격 (orchestrator의 클립 스레드가 씀) -----
-STARTED_STATES = ("uploading", "drafted", "done", "failed")   # 실제로 올리기를 시작한 것(하루 횟수에 셈)
+# ----- 순서·간격 (orchestrator의 클립·유튜브 스레드가 씀) -----
+STARTED_STATES = ("uploading", "drafted", "done", "failed")   # 실제로 올리기를 시작한 것(하루 횟수에 셈, skipped 제외)
 ACTIVE_HOURS = (9, 22)          # 한국 시간 9시~22시 사이에만 올린다(새벽 업로드는 기계처럼 보임)
+_NOT_BEFORE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 
-def daily_slots(day: date, count: int, min_gap_seconds: float, tz) -> list[datetime]:
-    """날짜별로 재현 가능한 업로드 시각을 정하고 마감 전 30분은 비워 둔다."""
+def daily_slots(day: date, count: int, min_gap_seconds: float, tz, salt: str = "") -> list[datetime]:
+    """날짜별로 재현 가능한 업로드 시각을 정하고 마감 전 30분은 비워 둔다(9시~21시 30분).
+    salt가 비어 있으면 날짜 문자열만 시드로 써 기존 클립 시각을 그대로 유지한다."""
     if count <= 0:
         return []
     opening, closing = ACTIVE_HOURS
@@ -336,31 +339,59 @@ def daily_slots(day: date, count: int, min_gap_seconds: float, tz) -> list[datet
     spare = span - gap * (count - 1)
     if spare < 0:
         return [start + timedelta(minutes=span * i / (count - 1)) for i in range(count)]
-    rng = random.Random(day.isoformat())
+    seed = f"{day.isoformat()}:{salt}" if salt else day.isoformat()
+    rng = random.Random(seed)
     offsets = sorted(rng.randint(0, spare) for _ in range(count))
     return [start + timedelta(minutes=offset + i * gap) for i, offset in enumerate(offsets)]
 
 
+def pick_queued(states: dict[int, dict[str, Any]], now: float, tz: Any = None) -> int | None:
+    """대기 중(queued)인 작업 중 지금 올릴 수 있는 가장 앞선 작업 번호(not_before·retry_after·at 순)."""
+    from zoneinfo import ZoneInfo
+    tz = tz or ZoneInfo("Asia/Seoul")
+    here = datetime.fromtimestamp(now, tz)
+    queued_states = [(job_id, s) for job_id, s in states.items() if isinstance(s, dict) and s.get("state") == "queued"]
+    if any(s.get("retry_after") is not None and float(s["retry_after"]) > now for _, s in queued_states):
+        return None
+    eligible: list[tuple[float, int]] = []
+    for job_id, s in queued_states:
+        nb = s.get("not_before")
+        if nb is not None:
+            if not isinstance(nb, str) or not _NOT_BEFORE_RE.match(nb):
+                log.warning("작업 %s번 not_before 형식 오류로 건너뜀: %r", job_id, nb)
+                continue
+            try:
+                nb_date = date.fromisoformat(nb)
+            except ValueError:
+                log.warning("작업 %s번 not_before 날짜 오류로 건너뜀: %r", job_id, nb)
+                continue
+            if here.date() < nb_date:
+                continue
+        at_val = float(s["at"]) if s.get("at") is not None else 0.0
+        eligible.append((at_val, job_id))
+    return min(eligible)[1] if eligible else None
+
+
 def pick_next(states: dict[int, dict[str, Any]], now: float, daily_max: int, min_gap_seconds: float,
-              tz: Any = None) -> int | None:
-    """올릴 차례인 작업 번호(가장 오래 기다린 것). 시간대·하루 횟수·간격·연결 재시도 대기에 걸리면 None.
-    states: 작업 번호 → checkpoint['clip']."""
+              tz: Any = None, salt: str = "", latest: tuple[int, int] | None = None) -> int | None:
+    """올릴 차례인 작업 번호(가장 오래 기다린 것, 같으면 작업 번호). 시간대·하루 횟수·간격·대기에 걸리면 None.
+    states: 작업 번호 → checkpoint['clip'] 또는 checkpoint['youtube'].
+    latest: 선택 마감 시각 (시, 분). 주면 그 시각을 지난 뒤에는 새로 고르지 않는다."""
     from zoneinfo import ZoneInfo
     tz = tz or ZoneInfo("Asia/Seoul")
     here = datetime.fromtimestamp(now, tz)
     if not ACTIVE_HOURS[0] <= here.hour < ACTIVE_HOURS[1]:
         return None
-    started = [float(s.get("started_at") or 0) for s in states.values() if s.get("state") in STARTED_STATES]
+    if latest is not None and here > datetime(here.year, here.month, here.day, latest[0], latest[1], tzinfo=tz):
+        return None
+    started = [float(s["started_at"]) for s in states.values()
+               if isinstance(s, dict) and s.get("state") in STARTED_STATES and s.get("started_at") not in (None, "")]
     today = [t for t in started if datetime.fromtimestamp(t, tz).date() == here.date()]
     if len(today) >= daily_max:
         return None
     if started and now - max(started) < min_gap_seconds:
         return None
-    slots = daily_slots(here.date(), daily_max, min_gap_seconds, tz)
+    slots = daily_slots(here.date(), daily_max, min_gap_seconds, tz, salt=salt)
     if here < slots[len(today)]:
         return None
-    queued_states = [(job_id, s) for job_id, s in states.items() if s.get("state") == "queued"]
-    if any(s.get("retry_after") is not None and float(s["retry_after"]) > now for _, s in queued_states):
-        return None
-    queued = [(float(s.get("at") or 0), job_id) for job_id, s in queued_states]
-    return min(queued)[1] if queued else None
+    return pick_queued(states, now, tz)

@@ -4,7 +4,7 @@
   허락 결과: secrets/youtube_token.json(권한 600). 둘 다 Git 제외(secrets/).
   처음 허락은 scripts/youtube_auth.py로 한다.
 - 권한은 '업로드'와 '읽기'만 받는다(영상 삭제·수정·댓글 권한 없음 → 열쇠가 새어도 피해를 줄임).
-- 구글 심사 전 프로젝트에서 올린 영상은 비공개로 잠기므로, 심사 통과 뒤 .env YOUTUBE_AUTO_UPLOAD=1로 켠다.
+- 2026-11-02부터 미심사 프로젝트도 공개 업로드 가능. .env YOUTUBE_AUTO_UPLOAD=1로 켠다.
 - 같은 영상이 두 번 올라가지 않게 하는 장부 기록은 orchestrator가 한다(올리기 직전 'uploading' 저장).
 """
 from __future__ import annotations
@@ -149,21 +149,47 @@ class YouTubeUploader:
             raise YouTubeError("업로드 응답에 영상 ID가 없음")
         return video_id
 
-    def recent_videos(self, limit: int = 10) -> list[dict[str, Any]]:
-        """채널에 최근 올린 영상의 설정(카테고리·AI 표시·공개 상태). 처음 설정을 맞출 때 쓴다."""
+    def _get_json(self, sess: Any, path: str, params: dict[str, Any], label: str) -> dict[str, Any]:
+        try:
+            resp = sess.get(f"{API_URL}/{path}", params=params, timeout=TIMEOUT)
+        except Exception as exc:  # noqa: BLE001 - 네트워크 오류 등
+            raise YouTubeError(f"{label} 연결 오류: {exc.__class__.__name__}") from exc
+        if resp.status_code != 200:
+            raise YouTubeError(f"{label} 실패 {resp.status_code}: {_reason(resp)}")
+        try:
+            data = resp.json() or {}
+        except Exception as exc:  # noqa: BLE001
+            raise YouTubeError(f"{label} 응답 해석 실패: {exc.__class__.__name__}") from exc
+        if not isinstance(data, dict):
+            raise YouTubeError(f"{label} 응답 형식이 올바르지 않음")
+        return data
+
+    def privacy_status(self, video_id: str) -> str | None:
+        """영상의 공개 상태(public/private/unlisted). 영상이 없으면 None. 조회 오류면 YouTubeError."""
         sess = self.session()
-        ch = sess.get(f"{API_URL}/channels", params={"part": "contentDetails,snippet", "mine": "true"}, timeout=TIMEOUT).json()
+        data = self._get_json(sess, "videos", {"part": "status", "id": video_id}, "영상 공개 상태 조회")
+        items = data.get("items") or []
+        if not items:
+            return None
+        return (items[0].get("status") or {}).get("privacyStatus")
+
+    def recent_videos(self, limit: int = 10) -> list[dict[str, Any]]:
+        """채널에 최근 올린 영상의 설정(카테고리·AI 표시·공개 상태·올린 시각). 설정 확인·공개 확인 잠금에 쓴다."""
+        sess = self.session()
+        ch = self._get_json(sess, "channels", {"part": "contentDetails,snippet", "mine": "true"}, "채널 조회")
         item = (ch.get("items") or [{}])[0]
         uploads = item.get("contentDetails", {}).get("relatedPlaylists", {}).get("uploads")
         if not uploads:
             raise YouTubeError("채널을 찾지 못함(잘체크 채널 계정으로 로그인했는지 확인)")
-        pl = sess.get(f"{API_URL}/playlistItems", params={"part": "contentDetails", "playlistId": uploads,
-                                                          "maxResults": limit}, timeout=TIMEOUT).json()
+        pl = self._get_json(sess, "playlistItems",
+                            {"part": "contentDetails", "playlistId": uploads, "maxResults": limit},
+                            "최근 영상 목록 조회")
         ids = [i["contentDetails"]["videoId"] for i in pl.get("items", [])]
         if not ids:
             return []
-        vids = sess.get(f"{API_URL}/videos", params={"part": "snippet,status", "id": ",".join(ids)}, timeout=TIMEOUT).json()
+        vids = self._get_json(sess, "videos", {"part": "snippet,status", "id": ",".join(ids)}, "최근 영상 상세 조회")
         return [{"channel": item.get("snippet", {}).get("title"), "id": v["id"], "title": v["snippet"]["title"],
+                 "publishedAt": v["snippet"].get("publishedAt"),
                  "categoryId": v["snippet"].get("categoryId"),
                  "defaultLanguage": v["snippet"].get("defaultLanguage"),
                  "defaultAudioLanguage": v["snippet"].get("defaultAudioLanguage"),

@@ -311,3 +311,124 @@ def test_used_blog_media_ids(conn):
     db.save_checkpoint(conn, b, "media", {"blog": [{"id": 13}]})
     assert db.used_blog_media_ids(conn) == {11, 12, 13}          # 쇼츠 배경은 세지 않음
     assert db.used_blog_media_ids(conn, exclude_job_id=b) == {11, 12}
+
+
+def _make_published_with_video(conn, tmp_path, topic, post_id, with_video=True):
+    jid = ready_for_publish(conn, topic, post_id=post_id)
+    db.update_fields(conn, jid, title=f"제목 {topic}")
+    if with_video:
+        v = tmp_path / f"v{jid}.mp4"
+        v.write_bytes(b"mp4")
+        db.save_checkpoint(conn, jid, "video", {"path": str(v)})
+        db.update_fields(conn, jid, video_path=str(v))
+    db.begin_publishing(conn, jid)
+    db.mark_published(conn, jid, post_id, f"https://jalcheck.com/post-{post_id}/")
+    return jid
+
+
+def test_queue_youtube_jobs_order_update_first_and_atomic(conn, tmp_path):
+    a = _make_published_with_video(conn, tmp_path, "A", 1)
+    b = _make_published_with_video(conn, tmp_path, "B", 2)
+    c = _make_published_with_video(conn, tmp_path, "C", 3)
+    no_vid = _make_published_with_video(conn, tmp_path, "D", 4, with_video=False)
+    unpub = ready_for_publish(conn, "미발행", post_id=5)
+
+    # 적은 순서대로 at 증가 + post_url 포함
+    assert db.queue_youtube_jobs(conn, [b, a], not_before="2026-12-30", now=1000) == [b, a]
+    yt_b = db.get_job(conn, b)["checkpoint"]["youtube"]
+    yt_a = db.get_job(conn, a)["checkpoint"]["youtube"]
+    assert yt_b == {"state": "queued", "post_url": "https://jalcheck.com/post-2/", "at": 1000, "not_before": "2026-12-30"}
+    assert yt_a == {"state": "queued", "post_url": "https://jalcheck.com/post-1/", "at": 1001, "not_before": "2026-12-30"}
+
+    # --first: 기존 queued(1000, 1001)보다 앞
+    assert db.queue_youtube_jobs(conn, [c], first=True, now=2000) == [c]
+    yt_c = db.get_job(conn, c)["checkpoint"]["youtube"]
+    assert yt_c["at"] < yt_b["at"] and "not_before" not in yt_c
+
+    # 이미 queued면 not_before·순서만 갱신 (post_url 유지)
+    assert db.queue_youtube_jobs(conn, [a, b], not_before="2026-12-28", first=True, now=3000) == [a, b]
+    yt_a2 = db.get_job(conn, a)["checkpoint"]["youtube"]
+    yt_b2 = db.get_job(conn, b)["checkpoint"]["youtube"]
+    assert yt_a2["at"] < yt_b2["at"] < yt_c["at"]
+    assert yt_a2["not_before"] == "2026-12-28" and yt_a2["post_url"] == "https://jalcheck.com/post-1/"
+
+    # 하나라도 거부되면 아무것도 바꾸지 않음(원자적)
+    before_c = db.get_job(conn, c)["checkpoint"]["youtube"]
+    for bad in (no_vid, unpub, 9999):
+        with pytest.raises(JobError):
+            db.queue_youtube_jobs(conn, [c, bad], not_before="2027-01-01", now=4000)
+        assert db.get_job(conn, c)["checkpoint"]["youtube"] == before_c
+
+
+@pytest.mark.parametrize("blocked_state", ["uploading", "done", "failed", "skipped"])
+def test_queue_youtube_jobs_rejects_terminal_or_active_states(conn, tmp_path, blocked_state):
+    ok = _make_published_with_video(conn, tmp_path, "OK", 10)
+    bad = _make_published_with_video(conn, tmp_path, "BAD", 11)
+    db.save_checkpoint(conn, bad, "youtube", {"state": blocked_state, "at": 100})
+    with pytest.raises(JobError, match=blocked_state):
+        db.queue_youtube_jobs(conn, [ok, bad], now=5000)
+    assert "youtube" not in db.get_job(conn, ok)["checkpoint"]
+    assert db.get_job(conn, bad)["checkpoint"]["youtube"]["state"] == blocked_state
+
+
+def test_jobctl_youtube_cli_queue_and_list(tmp_path, monkeypatch, capsys):
+    from types import SimpleNamespace
+    from scripts import jobctl
+
+    db_path = tmp_path / "jobs.sqlite3"
+    c = db.connect(db_path)
+    j1 = _make_published_with_video(c, tmp_path, "첫글", 21)
+    j2 = _make_published_with_video(c, tmp_path, "둘째글", 22)
+    j3 = _make_published_with_video(c, tmp_path, "끝난글", 23)
+    db.save_checkpoint(c, j3, "youtube", {"state": "done", "video_id": "V1", "at": 50})
+    c.close()
+
+    monkeypatch.setattr(jobctl, "load_settings", lambda: SimpleNamespace(db_path=db_path))
+
+    # 등록
+    monkeypatch.setattr("sys.argv", ["jobctl.py", "youtube", str(j2), str(j1), "--not-before", "2026-12-29"])
+    assert jobctl.main() == 0
+    assert "등록·갱신 완료" in capsys.readouterr().out
+
+    # done 포함 시 전체 거부
+    monkeypatch.setattr("sys.argv", ["jobctl.py", "youtube", str(j1), str(j3), "--first"])
+    assert jobctl.main() == 1
+    assert "오류" in capsys.readouterr().out
+
+    # 단독 실행: 번호·상태·not_before·제목 출력
+    monkeypatch.setattr("sys.argv", ["jobctl.py", "youtube"])
+    assert jobctl.main() == 0
+    out = capsys.readouterr().out
+    lines = [ln for ln in out.splitlines() if ln.strip()]
+    assert len(lines) == 3
+    assert str(j2) in lines[0] and "queued" in lines[0] and "2026-12-29" in lines[0] and "제목 둘째글" in lines[0]
+    assert str(j1) in lines[1] and "queued" in lines[1] and "제목 첫글" in lines[1]
+    assert str(j3) in lines[2] and "done" in lines[2] and "제목 끝난글" in lines[2]
+
+    # 번호 없이 옵션만 주면 오류
+    monkeypatch.setattr("sys.argv", ["jobctl.py", "youtube", "--first"])
+    assert jobctl.main() == 1
+
+
+def test_save_youtube_if_atomic_cas(conn):
+    jid = db.create_job(conn, "CAS 시험")
+    first = {"state": "queued", "post_url": "https://jalcheck.com/1/", "at": 100}
+    # 이전 값이 없을 때만 성공
+    assert db.save_youtube_if(conn, jid, None, first) is True
+    assert db.get_job(conn, jid)["checkpoint"]["youtube"] == first
+
+    # 이미 값이 있으면 expected=None은 실패하고 기존 값을 보존
+    assert db.save_youtube_if(conn, jid, None, {"state": "queued", "at": 999}) is False
+    assert db.get_job(conn, jid)["checkpoint"]["youtube"] == first
+
+    # 기대한 이전 값과 일부(at·not_before)라도 다르면 실패
+    assert db.save_youtube_if(conn, jid, {**first, "at": 101}, {"state": "uploading", "at": 200}) is False
+    assert db.save_youtube_if(conn, jid, {**first, "not_before": "2026-12-30"}, {"state": "uploading", "at": 200}) is False
+    assert db.get_job(conn, jid)["checkpoint"]["youtube"] == first
+
+    # 정확히 같으면 원자적으로 교체
+    uploading = {**first, "state": "uploading", "started_at": 200, "at": 200}
+    assert db.save_youtube_if(conn, jid, first, uploading) is True
+    assert db.get_job(conn, jid)["checkpoint"]["youtube"] == uploading
+    assert db.save_youtube_if(conn, jid, first, {"state": "skipped", "at": 201}) is False
+    assert db.get_job(conn, jid)["checkpoint"]["youtube"] == uploading

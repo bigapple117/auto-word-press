@@ -141,10 +141,12 @@ class Settings:
     fonts_dir: Path = field(default=ROOT / "assets" / "fonts")
     music_file: Path = field(default=ROOT / "assets" / "music" / "daily-beetle.mp3")   # 출처 표기: youtube_kit
 
-    # 유튜브 쇼츠 자동 업로드(src/youtube_upload.py). 구글 심사 통과 전에는 영상이 비공개로 잠겨 끔(기본)
+    # 유튜브 쇼츠 자동 업로드(src/youtube_upload.py). 2026-11-02부터 미심사 프로젝트도 공개 업로드 가능(기본 끔·하루 횟수 제한)
     youtube_auto_upload: bool = False
     youtube_category_id: str = ""     # 이미 올린 영상과 같게(scripts/youtube_auth.py inspect로 확인)
     youtube_ai_label: bool = False    # '변경되거나 합성된 콘텐츠' 표시
+    youtube_daily_max: int = 2
+    youtube_min_gap_hours: float = 4.0
 
     # 네이버 클립 자동 업로드(src/clip_upload.py, 에이서 크롬 원격 조종). 주 계정이라 기본 끔·하루 횟수 제한
     clip_auto_upload: bool = False
@@ -222,6 +224,8 @@ def load_settings(env_file: Path | None = None) -> Settings:
         youtube_auto_upload=_env_bool("YOUTUBE_AUTO_UPLOAD", d.youtube_auto_upload),
         youtube_category_id=_env("YOUTUBE_CATEGORY_ID"),
         youtube_ai_label=_env_bool("YOUTUBE_AI_LABEL", d.youtube_ai_label),
+        youtube_daily_max=_env_int("YOUTUBE_DAILY_MAX", d.youtube_daily_max),
+        youtube_min_gap_hours=_env_float("YOUTUBE_MIN_GAP_HOURS", d.youtube_min_gap_hours),
         clip_auto_upload=_env_bool("CLIP_AUTO_UPLOAD", d.clip_auto_upload),
         clip_mode=_env("CLIP_MODE", d.clip_mode),
         clip_category=_env("CLIP_CATEGORY", d.clip_category),

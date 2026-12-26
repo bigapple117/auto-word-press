@@ -9,7 +9,7 @@ ENV_NAMES = [
     "GOOGLE_SERVICE_ACCOUNT_FILE", "GOOGLE_SHEET_ID", "TTS_VOICE", "WEB_HOST", "WEB_PORT",
     "DATA_DIR", "FFMPEG_BIN", "FFPROBE_BIN", "FONTS_DIR", "GEMINI_FLEX", "GEMINI_CACHE",
     "CREDIT_GATE", "DECISION_SHADOW", "AUDIO_CHECK",
-    "YOUTUBE_AUTO_UPLOAD", "YOUTUBE_AI_LABEL", "CLIP_AUTO_UPLOAD",
+    "YOUTUBE_AUTO_UPLOAD", "YOUTUBE_AI_LABEL", "YOUTUBE_DAILY_MAX", "YOUTUBE_MIN_GAP_HOURS", "CLIP_AUTO_UPLOAD",
 ]
 
 
@@ -31,6 +31,19 @@ def test_defaults_when_env_empty(tmp_path):
     assert s.tts_voice == "ko-KR-SunHiNeural"
     assert s.web_host == "127.0.0.1" and s.web_port == 8000
     assert s.db_path == config.ROOT / "data" / "jobs.sqlite3"
+    assert s.youtube_daily_max == 2 and s.youtube_min_gap_hours == 4.0
+
+
+def test_youtube_daily_settings_override_and_validation(tmp_path, monkeypatch):
+    s = load_settings(write_env(tmp_path, "YOUTUBE_DAILY_MAX=3\nYOUTUBE_MIN_GAP_HOURS=2.5\n"))
+    assert s.youtube_daily_max == 3 and s.youtube_min_gap_hours == 2.5
+    monkeypatch.setenv("YOUTUBE_DAILY_MAX", "abc")
+    with pytest.raises(ValueError, match="YOUTUBE_DAILY_MAX"):
+        load_settings(write_env(tmp_path, ""))
+    monkeypatch.delenv("YOUTUBE_DAILY_MAX")
+    monkeypatch.setenv("YOUTUBE_MIN_GAP_HOURS", "abc")
+    with pytest.raises(ValueError, match="YOUTUBE_MIN_GAP_HOURS"):
+        load_settings(write_env(tmp_path, ""))
 
 
 def test_gemini_flex_default_and_environment_override(tmp_path, monkeypatch):

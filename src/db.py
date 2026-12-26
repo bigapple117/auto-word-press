@@ -7,9 +7,12 @@
 from __future__ import annotations
 
 import json
+import math
+import re
 import sqlite3
+import time
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -194,6 +197,128 @@ def youtube_states(conn: sqlite3.Connection) -> dict[int, dict[str, Any]]:
     rows = conn.execute("SELECT id, json_extract(checkpoint, '$.youtube') FROM jobs "
                         "WHERE json_extract(checkpoint, '$.youtube') IS NOT NULL ORDER BY id").fetchall()
     return {int(r[0]): json.loads(r[1]) for r in rows}
+
+
+def save_youtube_if(
+    conn: sqlite3.Connection,
+    job_id: int,
+    expected: dict[str, Any] | None,
+    data: dict[str, Any],
+) -> bool:
+    """checkpoint.youtube가 기대한 이전 값(expected)과 같을 때만 data로 바꾼다(원자적).
+    바꿨으면 True, 그사이 다른 곳이 바꿨으면 아무것도 고치지 않고 False."""
+    payload = json.loads(json.dumps(data, ensure_ascii=False))
+    with _write(conn):
+        checkpoint = json.loads(_get_for_update(conn, job_id)["checkpoint"])
+        if checkpoint.get("youtube") != expected:
+            return False
+        checkpoint["youtube"] = payload
+        conn.execute(
+            "UPDATE jobs SET checkpoint = ?, updated_at = ? WHERE id = ?",
+            (json.dumps(checkpoint, ensure_ascii=False), _now(), job_id),
+        )
+        return True
+
+
+_ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+def list_youtube_jobs(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+    """유튜브 장부가 있는 모든 작업(번호 순)."""
+    rows = conn.execute(
+        "SELECT * FROM jobs WHERE json_extract(checkpoint, '$.youtube') IS NOT NULL ORDER BY id"
+    ).fetchall()
+    return [_row_to_dict(r) for r in rows]
+
+
+def queue_youtube_jobs(
+    conn: sqlite3.Connection,
+    job_ids: list[int],
+    not_before: str | None = None,
+    first: bool = False,
+    now: int | None = None,
+) -> list[int]:
+    """발행 완료된 작업을 유튜브 대기열(queued)에 한 트랜잭션으로 등록·갱신한다.
+
+    - 발행됨(published), 영상 파일 존재, post_url 존재 조건을 모두 만족해야 한다.
+    - 이미 queued면 not_before·순서(at)만 갱신하고, uploading·done·failed·skipped는 거부한다.
+    - 하나라도 거부되면 아무것도 바꾸지 않는다(BEGIN IMMEDIATE로 실행기와 충돌 방지).
+    """
+    if not job_ids:
+        raise JobError("작업 번호를 하나 이상 적어 주세요")
+    if len(set(job_ids)) != len(job_ids):
+        seen: set[int] = set()
+        dups: list[int] = []
+        for i in job_ids:
+            if i in seen:
+                dups.append(i)
+            else:
+                seen.add(i)
+        raise JobError(f"중복된 작업 번호가 있습니다: {', '.join(str(i) for i in dups)}")
+    if not_before is not None:
+        if not isinstance(not_before, str) or not _ISO_DATE_RE.match(not_before):
+            raise JobError(f"not-before는 YYYY-MM-DD 형식이어야 합니다: {not_before!r}")
+        try:
+            date.fromisoformat(not_before)
+        except ValueError as exc:
+            raise JobError(f"올바른 날짜가 아닙니다: {not_before!r}") from exc
+
+    now_int = int(time.time() if now is None else now)
+    id_set = set(job_ids)
+    with _write(conn):
+        targets: list[tuple[int, dict[str, Any], dict[str, Any], str]] = []
+        for job_id in job_ids:
+            row = _get_for_update(conn, job_id)
+            if row["status"] != "published":
+                raise JobError(f"작업 {job_id}번은 발행 완료(published) 상태가 아닙니다 ({row['status']})")
+            cp = json.loads(row["checkpoint"])
+            video = (cp.get("video") or {}).get("path") or row["video_path"]
+            if not video or not Path(video).is_file():
+                raise JobError(f"작업 {job_id}번에 영상 파일이 없습니다")
+            post_url = (row["post_url"] or "").strip()
+            if not post_url:
+                raise JobError(f"작업 {job_id}번에 발행 글 주소(post_url)가 없습니다")
+            yt = cp.get("youtube")
+            if yt is not None:
+                if not isinstance(yt, dict) or yt.get("state") != "queued":
+                    st = yt.get("state") if isinstance(yt, dict) else type(yt).__name__
+                    raise JobError(f"작업 {job_id}번은 유튜브 상태가 '{st}'여서 대기열에 넣을 수 없습니다")
+            targets.append((job_id, cp, dict(yt) if isinstance(yt, dict) else {}, post_url))
+
+        other_ats: list[float] = []
+        for r in conn.execute(
+            "SELECT id, json_extract(checkpoint, '$.youtube') FROM jobs "
+            "WHERE json_extract(checkpoint, '$.youtube') IS NOT NULL"
+        ).fetchall():
+            if r[0] in id_set:
+                continue
+            st = json.loads(r[1])
+            if isinstance(st, dict) and st.get("state") == "queued":
+                other_ats.append(float(st["at"]) if st.get("at") is not None else 0.0)
+
+        if first and other_ats:
+            base = min(now_int, math.floor(min(other_ats)) - len(job_ids))
+        elif other_ats:
+            base = max(now_int, math.ceil(max(other_ats)) + 1)
+        else:
+            base = now_int
+
+        updated_at = _now()
+        for idx, (job_id, cp, prev_yt, post_url) in enumerate(targets):
+            if prev_yt:
+                new_yt = {**prev_yt, "state": "queued", "at": base + idx}
+                if not new_yt.get("post_url"):
+                    new_yt["post_url"] = post_url
+            else:
+                new_yt = {"state": "queued", "post_url": post_url, "at": base + idx}
+            if not_before is not None:
+                new_yt["not_before"] = not_before
+            cp["youtube"] = new_yt
+            conn.execute(
+                "UPDATE jobs SET checkpoint = ?, updated_at = ? WHERE id = ?",
+                (json.dumps(cp, ensure_ascii=False), updated_at, job_id),
+            )
+    return list(job_ids)
 
 
 def list_jobs(
