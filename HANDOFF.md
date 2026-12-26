@@ -80,7 +80,7 @@
 - 목표: 쇼츠 하루 2편 자동 업로드 지켜보기 + 구글이 안 읽은 글의 등록 늘리기
 - 끝난 일: (모두 조회만, 코드·설정 변경과 새 커밋 없음) 쇼츠 대기 21편 순서·따라잡는 시점 계산(새 글이 없으면 01-07쯤, 매일 1편이면 01-16쯤), 자동 등록 0편 원인 확인(기본 제도 90개를 모두 등록해 남은 주제가 없음, 뉴스에서도 못 찾음), 구글 등록 재조회(88편 중 등록 41, 발견됨·안 읽음 29, 모름 18)
 - 하던 일: 색인 생성 요청 결과 기다리기. 사용자가 서치 콘솔에 10편을 넣었다고 함("넣었어"). 19:15 KST 조회에서는 10편 모두 아직 안 읽힘
-- 다음 단계: 1) 첫 작업(구글 AI Pro 요금제의 월 API 제공량 질문)에 답 2) 12-27 14:43 알림 `03430d`(113번 14:25 업로드 확인) 3) 12-27 19:23 색인 10편 다시 조회(새 채팅으로 오는 예약) 4) 2027-01-10 20:07 알림 `d59158`(새 제목 6짝 비교)
+- 다음 단계: 1) 첫 작업(구글 AI Pro 요금제의 월 API 제공량 질문)에 답 2) 12-27 14:43 알림 `03430d`(113번 14:25 업로드 확인) 3) 12-27 19:23 알림 `fda356`(색인 요청 10편 다시 조회, 새 대화로 열림) 4) 2027-01-10 20:07 알림 `d59158`(새 제목 6짝 비교)
 - 색인 요청 10편(slug): marriage-tax-credit, youth-first-pension-premium-support, isa-tax-exemption-guide, national-scholarship-eligibility-amounts, student-loan-eligibility-application, simplified-taxation-guide, electric-vehicle-subsidy-guide, parental-leave-benefit-guide, k-pass-refund-guide, national-tomorrow-learning-card-guide
 - 사용자와 정한 사항: 쇼츠 하루 2편·매일 다른 무작위 시각, 올리기 전 숫자 대조 유지, 비교 짝은 하루씩 번갈아 먼저 올림, 12번·72번은 올리지 않음. 미등록 글 10편은 사용자가 직접 색인 요청(선택지 1). 제도 후보 추가는 고르지 않음
 - 주의할 점: 발행량이 많아 구글이 안 읽는다는 것은 추정이고 확인된 사실이 아님. 등록이 늘어도 요청 덕분이라고 단정하지 않음. URL 검사 API의 siteUrl은 `https://jalcheck.com/`(SearchConsole.url은 다른 주소라 쓰면 403). 유튜브 대기열 확인은 `.venv/bin/python scripts/jobctl.py youtube`. 비공개·실패·건너뜀이면 자동으로 다시 올리지 않음
