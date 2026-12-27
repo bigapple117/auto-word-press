@@ -35,9 +35,8 @@ def test_news_gate_codes_and_update_note(tmp_path):
     g1 = news_gate.evaluate(conn, "주제", news_cp(
         sources=[{"url": "https://www.molit.go.kr/a", "via": "direct"}],
         warnings=["자료에서 못 찾은 숫자: 30만 원"],
-        field="주거",
     ), checker()[0], now)
-    assert g1["ok"] is False and set(g1["codes"]) == {"hosts", "figures", "field"}
+    assert g1["ok"] is False and set(g1["codes"]) == {"hosts", "figures"}
 
     g2 = news_gate.evaluate(conn, "주제", news_cp(), checker(codex_fail=True, gemini_fail=True)[0], now)
     assert g2["codes"] == ["ai_failed"]
@@ -177,23 +176,15 @@ def test_hosts_shortage_without_extra_url_shelves(env):  # noqa: F811
     assert svc.generator.calls == 1 and calls["tts"] == 0 and svc.telegram.requests == []
 
 
-def test_field_only_and_ai_failed_go_to_approval_without_fix(env):  # noqa: F811
+def test_ai_failed_goes_to_approval_without_fix(env):  # noqa: F811
     orch, svc, conn, _ = env
     svc.fetch = lambda urls, max_sources=4, fallback=None: (_two_host_sources(), [])
-    # 1) field만 걸림
-    j_field = db.create_job(conn, "주거 지원", checkpoint={"topic_origin": origin(field="주거")})
-    orch.run_once()
-    assert db.get_job(conn, j_field)["status"] == "awaiting_approval"
-    assert db.get_job(conn, j_field)["checkpoint"]["news_gate"]["codes"] == ["field"]
-    assert svc.generator.calls == 1
-
-    # 2) ai_failed만 걸림
     orch.news_checker = checker(codex_fail=True, gemini_fail=True)[0]
     j_ai = db.create_job(conn, "기본 분야 지원", checkpoint={"topic_origin": origin()})
     orch.run_once()
     assert db.get_job(conn, j_ai)["status"] == "awaiting_approval"
     assert db.get_job(conn, j_ai)["checkpoint"]["news_gate"]["codes"] == ["ai_failed"]
-    assert svc.generator.calls == 2
+    assert svc.generator.calls == 1
 
 
 def test_skips_manual_given_and_refresh_jobs(env):  # noqa: F811

@@ -181,7 +181,7 @@ class Orchestrator:
                 why = "; ".join(str(r) for r in (prev.get("reasons") or []) if str(r).strip())[:200] or "확인 미통과"
                 gate = cp.get("news_gate")
                 end = ("통과했습니다" if not gate or gate.get("ok") else
-                       "승인 대기에 두었습니다. 자동 발행 전 확인이 남았습니다")   # AI 확인 실패·새 분야
+                       "승인 대기에 두었습니다. 자동 발행 전 확인이 남았습니다")   # AI 확인 실패
                 digest.add(self.svc.settings.data_dir,
                            f"작업 {job_id}번 '{job['topic']}': 확인에서 막혀 스스로 고친 뒤 {end}({why})")
             return "pass"
@@ -378,7 +378,7 @@ class Orchestrator:
             db.save_checkpoint(self.conn, job_id, "auto_apply", cp["auto_apply"])
 
         if news_gate.origin(cp) and "news_gate" not in cp:
-            # 뉴스에서 찾은 제도: 자동 발행 추가 조건(공식 자료 2곳·숫자 경고 0·다른 회사 AI 확인·새 분야 첫 3편)
+            # 뉴스에서 찾은 제도: 자동 발행 추가 조건(공식 자료 2곳·숫자 경고 0·다른 회사 AI 확인)
             cp["news_gate"] = news_gate.evaluate(self.conn, job["topic"], cp, self.news_checker)
             db.save_checkpoint(self.conn, job_id, "news_gate", cp["news_gate"])
 

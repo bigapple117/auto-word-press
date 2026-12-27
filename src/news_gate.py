@@ -6,12 +6,12 @@
 1. 공식 사이트 자료: 서로 다른 공식 사이트(.go.kr 등, source_finder.is_official) 2곳 이상을 글 자료로 읽음.
    뉴스 인용(via=news)·법령 조문(via=law)은 세지 않는다(제도 안내 페이지가 아님).
 2. '자료에서 못 찾은 숫자' 경고 0개(1순위 모델 대조 뒤에도 남은 것).
-3. 새 분야(topic_finder.BASE_FIELD 밖, 예: 주거·연금) 뉴스 주제 글은 그 분야 첫 NEW_FIELD_MANUAL편까지 사람이 확인.
-4. 글 쓴 AI(Gemini API)와 다른 회사 AI의 확인: '실제 있는 제도이고 오늘 신청할 수 있는가, 글 내용이 옛 기준이 아닌가'.
+3. 글 쓴 AI(Gemini API)와 다른 회사 AI의 확인: '실제 있는 제도이고 오늘 신청할 수 있는가, 글 내용이 옛 기준이 아닌가'.
    내용 갱신이 필요하다는 의견(needs_update)이 나오면 불통과(2026-12-27 사용자 결정, 118번이 옛 기준으로 통과된 일).
    Codex(gpt-6.2-sol high)가 기본. Codex를 쓸 수 없으면(5시간 한도 50% 넘음·오류) Gemini 구독
    (agy CLI gemini-4-neon-high, 글 쓴 3.8-flash와 다른 더 강한 모델)로 대신 확인(사용자 결정).
-   둘 다 실패하면 불통과 → 버튼 승인. 1~3에서 이미 걸린 글은 사용량을 아끼려고 AI 확인을 생략한다.
+   둘 다 실패하면 불통과 → 버튼 승인. 1~2에서 이미 걸린 글은 사용량을 아끼려고 AI 확인을 생략한다.
+   새 분야(주거·연금 등) 첫 3편을 사람이 확인하던 조건은 없앴다(2026-12-27 사용자 결정).
 
 사실 확인 보류(daily_guard.fact_hold)와는 별개 조건이며, 둘 중 하나라도 걸리면 아침 자동 발행에서 빠진다.
 발행된 뉴스 제도는 data/topic_seeds_news.txt에 더해 다음부터 기본 목록처럼 쓴다(지역별 비교 글은 제외).
@@ -42,7 +42,6 @@ log = logging.getLogger(__name__)
 
 KST = ZoneInfo("Asia/Seoul")
 OFFICIAL_MIN = 2                 # 서로 다른 공식 사이트 자료 수
-NEW_FIELD_MANUAL = 3             # 새 분야 첫 몇 편은 사람이 확인
 CODEX_MODEL = "gpt-6.2-sol"
 CODEX_EFFORT = "high"
 GEMINI_MODEL = "gemini-4-neon-high"
@@ -101,19 +100,6 @@ def official_hosts(sources: Sequence[dict[str, Any]]) -> list[str]:
         if h and h not in hosts:
             hosts.append(h)
     return hosts
-
-
-def published_in_field(conn: sqlite3.Connection, fld: str) -> int:
-    """이미 발행한 뉴스 주제 글 중 이 분야 글 수."""
-    n = 0
-    for (raw,) in conn.execute("SELECT checkpoint FROM jobs WHERE status = 'published'"):
-        try:
-            o = origin(json.loads(raw or "{}"))
-        except ValueError:
-            continue
-        if o and o.get("field") == fld:
-            n += 1
-    return n
 
 
 # ---------- 다른 회사 AI 확인 ----------
@@ -239,12 +225,6 @@ def evaluate(conn: sqlite3.Connection, topic: str, cp: dict[str, Any], checker: 
     if figures:
         reasons.append(f"자료에서 못 찾은 숫자 {len(figures)}개")
         codes.append("figures")
-    fld = o.get("field") or BASE_FIELD
-    if fld != BASE_FIELD:
-        done = published_in_field(conn, fld)
-        if done < NEW_FIELD_MANUAL:
-            reasons.append(f"새 분야({fld}) 첫 {NEW_FIELD_MANUAL}편 중 {done + 1}번째 글")
-            codes.append("field")
     result: dict[str, Any] = {"at": now.isoformat(), "hosts": hosts, "checked_by": "", "verdict": ""}
     if reasons:
         reasons.append("다른 회사 AI 확인은 생략")

@@ -147,7 +147,6 @@ _NATIONAL_HOSTS = OFFICIAL_HOSTS | CENTRAL_GO_HOSTS
 
 # 뉴스 주제 범위(2026-11-23 사용자 결정): 단계적으로 넓힌다. 1단계 = 기존(복지 지원금·세금·절약) + 주거·연금.
 # 2단계(건강·의료·정책 금융상품)로 넓힐 때는 NEWS_FIELDS에 LATER_FIELDS를 더한다.
-# 새 분야(기본 밖) 뉴스 주제 글은 첫 3편을 자동 발행하지 않는다(news_gate.NEW_FIELD_MANUAL).
 BASE_FIELD = "기본"
 NEWS_FIELDS = (BASE_FIELD, "주거", "연금")
 LATER_FIELDS = ("건강·의료", "정책금융")

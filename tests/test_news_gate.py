@@ -76,7 +76,6 @@ def test_passes_when_all_conditions_met(conn):
 @pytest.mark.parametrize("kw, reason", [
     ({"sources": [{"url": "https://www.molit.go.kr/a", "via": "direct"}]}, "공식 사이트 자료 1곳"),
     ({"warnings": ["자료에서 못 찾은 숫자: 30만 원, 1,500만 원"]}, "못 찾은 숫자 2개"),
-    ({"field": "주거"}, "새 분야(주거) 첫 3편 중 1번째"),
 ])
 def test_static_failures_skip_ai(conn, kw, reason):
     ch, calls = checker()
@@ -86,14 +85,10 @@ def test_static_failures_skip_ai(conn, kw, reason):
     assert line.startswith(news_gate.MANUAL) and reason in line and "AI 확인은 생략" in line
 
 
-def test_new_field_auto_after_three_published(conn):
-    for i in range(3):
-        jid = db.create_job(conn, f"주거 {i}", checkpoint={"topic_origin": origin(field="주거")})
-        conn.execute("UPDATE jobs SET status = 'published' WHERE id = ?", (jid,))
-    conn.commit()
-    assert news_gate.published_in_field(conn, "주거") == 3
-    gate = news_gate.evaluate(conn, "주제", cp(field="주거"), checker()[0], NOW)
-    assert gate["ok"] is True
+def test_new_field_first_article_uses_same_conditions(conn):
+    ch, calls = checker()
+    gate = news_gate.evaluate(conn, "주제", cp(field="주거"), ch, NOW)   # 새 분야 첫 글도 같은 조건으로 자동 발행
+    assert gate["ok"] is True and calls == ["codex"]
 
 
 def test_codex_blocked_uses_gemini(conn):
