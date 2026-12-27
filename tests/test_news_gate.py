@@ -224,7 +224,7 @@ def test_orchestrator_holds_news_job_and_shows_reason(env, tmp_path):  # noqa: F
     ch, calls = checker()
     orch.news_checker = ch
     plain = db.create_job(conn, "일반 주제")
-    news = db.create_job(conn, "청년 이사비 지원 신청", checkpoint={"topic_origin": origin()})
+    news = db.create_job(conn, "청년 이사비 지원 신청", checkpoint={"topic_origin": origin(), "self_fix": {"edited": True}})
     orch.run_once()
     orch.run_once()
     job = db.get_job(conn, news)
@@ -245,7 +245,7 @@ def test_orchestrator_passing_news_job_is_auto_published_and_remembered(env, tmp
     orch, svc, conn, _ = env
     ch, calls = checker()
     orch.news_checker = ch
-    news = db.create_job(conn, "청년 이사비 지원 신청", checkpoint={"topic_origin": origin()})
+    news = db.create_job(conn, "청년 이사비 지원 신청", checkpoint={"topic_origin": origin(), "self_fix": {"edited": True}})
     orch.run_once()
     job = db.get_job(conn, news)
     assert job["checkpoint"]["news_gate"]["ok"] is False and calls == []      # 가짜 자료는 한 사이트
@@ -265,7 +265,7 @@ def test_orchestrator_passing_news_job_is_auto_published_and_remembered(env, tmp
 
 def test_late_recheck_is_dropped_when_job_redrafted(env):  # noqa: F811
     orch, svc, conn, _ = env
-    news = db.create_job(conn, "청년 이사비 지원 신청", checkpoint={"topic_origin": origin()})
+    news = db.create_job(conn, "청년 이사비 지원 신청", checkpoint={"topic_origin": origin(), "self_fix": {"edited": True}})
     orch.run_once()
     db.save_checkpoint(conn, news, "news_gate", {"ok": False, "at": "2026-11-20T00:00:00+00:00"})
 
@@ -283,7 +283,7 @@ def test_late_recheck_is_dropped_when_job_redrafted(env):  # noqa: F811
 
 def test_morning_rechecks_at_most_two_news_jobs(env, tmp_path, monkeypatch):  # noqa: F811
     orch, svc, conn, _ = env
-    ids = [db.create_job(conn, f"뉴스 {i}", checkpoint={"topic_origin": origin(name=f"제도 {i}")}) for i in range(3)]
+    ids = [db.create_job(conn, f"뉴스 {i}", checkpoint={"topic_origin": origin(name=f"제도 {i}"), "self_fix": {"edited": True}}) for i in range(3)]
     for i in ids:
         orch.run_once()
         db.save_checkpoint(conn, i, "news_gate", {"ok": True, "at": "2026-11-20T00:00:00+00:00"})   # 어제 이전 판정
@@ -297,7 +297,7 @@ def test_morning_rechecks_at_most_two_news_jobs(env, tmp_path, monkeypatch):  # 
 
 def test_morning_checks_passed_job_before_blocked_ones_and_notifies_new_block(env, tmp_path):  # noqa: F811
     orch, svc, conn, _ = env
-    ids = [db.create_job(conn, f"뉴스 {i}", checkpoint={"topic_origin": origin(name=f"제도 {i}")}) for i in range(4)]
+    ids = [db.create_job(conn, f"뉴스 {i}", checkpoint={"topic_origin": origin(name=f"제도 {i}"), "self_fix": {"edited": True}}) for i in range(4)]
     for i, ok in zip(ids, (False, False, True, True)):
         orch.run_once()
         content = db.get_job(conn, i)["checkpoint"]["content"]

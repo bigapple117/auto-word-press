@@ -336,12 +336,22 @@ class WordPressClient:
             return WPMedia(m["id"], m["source_url"])
         return None
 
-    def delete_job_media(self, job_id: int) -> list[int]:
-        """이 작업이 올린 미디어(파일 이름 jcjob-<번호>-<순서>)만 영구 삭제한다. 다시 쓰기 전에 사용."""
+    def delete_job_media(self, job_id: int, draft_id: int | None = None) -> list[int]:
+        """이 작업이 올린 미디어(파일 이름 jcjob-<번호>-<순서>)만 영구 삭제한다. 다시 쓰기 전에 사용.
+        draft_id를 주면(사람이 보지 않는 자동 다시 쓰기) 그 글이 아직 임시 글이고 다른 글이 이 사진을 쓰지 않을 때만
+        지운다. 아니면 하나도 지우지 않고 WPError."""
         pattern = re.compile(rf"^{re.escape(job_marker(job_id))}-\d+(-\d+)?$")
         with job_lock(job_id, self.lock_dir):
             items = self._get_all("/media", {"search": f"{job_marker(job_id)}-", "_fields": "id,source_url"})
             ids = [m["id"] for m in items if pattern.match(Path(urlparse(m.get("source_url", "")).path).stem)]
+            if draft_id is not None and ids:
+                post = self._get_or_none(draft_id, "id,status")
+                if post and post.get("status") not in ("draft", "trash"):
+                    raise WPError(f"글 {draft_id}번이 임시 글이 아닙니다({post.get('status')}). 사진을 지우지 않습니다", 409)
+                for m in items:
+                    if m["id"] in ids and self._media_in_use(m["id"], Path(urlparse(m["source_url"]).path).stem,
+                                                             draft_id, skip_own_body=True):
+                        raise WPError(f"사진 {m['id']}번을 다른 글에서도 쓰고 있어 지우지 않습니다", 409)
             for media_id in ids:
                 self._request("DELETE", f"/media/{media_id}", params={"force": "true"})
         return ids

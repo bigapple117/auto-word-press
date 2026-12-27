@@ -229,37 +229,47 @@ def evaluate(conn: sqlite3.Connection, topic: str, cp: dict[str, Any], checker: 
     o = origin(cp) or {}
     content = cp.get("content") or {}
     reasons: list[str] = []
+    codes: list[str] = []
     hosts = official_hosts(content.get("sources") or [])
     if len(hosts) < OFFICIAL_MIN:
         reasons.append(f"공식 사이트 자료 {len(hosts)}곳(기준 {OFFICIAL_MIN}곳 이상)")
+        codes.append("hosts")
     from src.auto_refresh import split_figures   # auto_refresh가 무거운 의존을 들여와 필요할 때만
     figures = split_figures(content.get("warnings") or [])
     if figures:
         reasons.append(f"자료에서 못 찾은 숫자 {len(figures)}개")
+        codes.append("figures")
     fld = o.get("field") or BASE_FIELD
     if fld != BASE_FIELD:
         done = published_in_field(conn, fld)
         if done < NEW_FIELD_MANUAL:
             reasons.append(f"새 분야({fld}) 첫 {NEW_FIELD_MANUAL}편 중 {done + 1}번째 글")
+            codes.append("field")
     result: dict[str, Any] = {"at": now.isoformat(), "hosts": hosts, "checked_by": "", "verdict": ""}
     if reasons:
         reasons.append("다른 회사 AI 확인은 생략")
-        return {**result, "ok": False, "reasons": reasons}
+        return {**result, "ok": False, "reasons": reasons, "codes": codes}
     prompt = build_prompt(topic, o, content.get("content") or {}, content.get("sources") or [],
                           now.astimezone(KST).date().isoformat())
     verdict, who, notes = (checker or Checker()).verify(prompt)
     result["checked_by"] = who
     if verdict is None:
         reasons.append("다른 회사 AI 확인 실패(" + ", ".join(notes) + ")")
+        codes.append("ai_failed")
     else:
         result["verdict"] = verdict.reason[:300]
         if not verdict.exists:
             reasons.append(f"{who}: 실제 운영 제도인지 확인 안 됨")
+            codes.append("not_exists")
         elif not verdict.open_now:
             reasons.append(f"{who}: 지금 신청 가능한지 확인 안 됨")
+            codes.append("not_open")
         if verdict.needs_update:
-            reasons.append(f"{who}: 글 내용 갱신 필요 - {verdict.update_note[:300] or '이유 안 적음'}")
-    return {**result, "ok": not reasons, "reasons": reasons, "notes": notes}
+            note = verdict.update_note[:300]
+            result["update_note"] = note
+            reasons.append(f"{who}: 글 내용 갱신 필요 - {note or '이유 안 적음'}")
+            codes.append("needs_update")
+    return {**result, "ok": not reasons, "reasons": reasons, "codes": codes, "notes": notes}
 
 
 def approval_line(gate: dict[str, Any] | None) -> str:

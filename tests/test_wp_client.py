@@ -431,3 +431,20 @@ def test_replace_featured_old_delete_failure_is_warning(tmp_path):
         3, 57, 1, _img(tmp_path), old.id,
         body_figure=lambda m: f'<figure><img src="{m.url}" class="wp-image-{m.id}"></figure>')
     assert not deleted and fake.posts[57]["featured_media"] == new.id
+
+
+def test_delete_job_media_with_draft_guard(tmp_path):
+    fake = FakeWP()
+    client = WordPressClient("https://jalcheck.com", "a", "b", session=fake, lock_dir=tmp_path / "locks")
+    photo = client.upload_media(_img(tmp_path), 3, 0)
+    status, used = "publish", False
+    client._get_or_none = lambda post_id, fields: {"id": post_id, "status": status}
+    client._media_in_use = lambda *a, **kw: used
+    with pytest.raises(WPError, match="임시 글이 아닙니다"):          # 그사이 사람이 직접 발행한 글
+        client.delete_job_media(3, draft_id=57)
+    status, used = "draft", True
+    with pytest.raises(WPError, match="다른 글에서도"):
+        client.delete_job_media(3, draft_id=57)
+    assert photo.id in fake.media
+    used = False
+    assert client.delete_job_media(3, draft_id=57) == [photo.id] and not fake.media

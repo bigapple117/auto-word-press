@@ -34,7 +34,7 @@ from src.content_schema import MasterContent
 from src.pipeline import (PipelineError, Services, gather_sources, gathered_usable, job_dir, make_content,
                           make_draft, make_tts, make_video,
                           pick_media, request_approval, sources_from)
-from src import api_pause, auto_refresh, credit_gate, daily_guard, freshness, news_gate, refresh, relay_watch, source_watch, topic_service
+from src import api_pause, auto_refresh, credit_gate, daily_guard, digest, freshness, news_gate, refresh, relay_watch, self_fix, source_watch, topic_service
 from src.daily_guard import DailyGuard
 from src.telegram_notifier import CreditAction, Decision, NextAction, RefreshCommand, StaleAction, TelegramError, TopicAction
 from src.wp_client import WPError
@@ -53,6 +53,7 @@ BOTTOM_CHECK_SECONDS = 5                   # 맨 아래 다음 글 버튼 확인
 NEXT_DEBOUNCE_SECONDS = 3.0                # [다음 글]을 이 안에 또 누르면 실수(두 번 눌림)로 보고 무시
 PROBE_RETRY_SECONDS = 15 * 60              # 확인 요청 자체가 네트워크 등으로 실패했을 때 다시 볼 간격
 HOLD_CHECK_SECONDS = 10 * 60               # 제도 변경 확인 질문에 답이 없는지 보는 간격
+FIX_HELD_SECONDS = 10 * 60                 # 승인 대기 보류 글 스스로 고치기 최소 간격
 NAMES = {"stale": "확인", "publish": "발행", "force": "발행", "hold": "보류", "cancel": "취소", "register": "주제 등록", "more": "새 후보",
          "next": "다음 글", "credit": "크레딧"}
 
@@ -99,6 +100,7 @@ class Orchestrator:
         self.pause = api_pause.PauseState(services.settings.data_dir)   # Gemini 계정 오류로 멈춤(파일, 재시작해도 유지)
         self._next_probe = 0.0                    # 멈춘 동안 다음 확인 시각
         self._next_hold_check = 0.0               # 제도 변경 확인 질문 다시 알림을 볼 시각
+        self._next_fix_held = 0.0                 # 승인 대기 보류 글 스스로 고치기 다음 시각
         self.credit = credit_gate.CreditGate(services.settings.data_dir, getattr(services.settings, "credit_gate", True))   # 무료 크레딧 바닥이면 새 글 안 씀
         self._credit_blocked = False              # 바닥으로 멈춘 것을 로그에 한 번만 남김
         self._yt_reconcile_retry_at = 0.0         # 유튜브 실패 확인 조회 오류 뒤 최소 10분 간격
@@ -108,6 +110,182 @@ class Orchestrator:
         """다음 상태로. 체크포인트로 건너뛸 때도 상태는 순서대로 지나간다."""
         if db.get_job(self.conn, job_id)["status"] != status:
             db.set_status(self.conn, job_id, status)
+
+    def _write_content(self, job: dict[str, Any], cp: dict[str, Any]) -> None:
+        """자료를 모으고 글을 써서 체크포인트에 저장한다."""
+        job_id, seconds, with_shorts = job["id"], job["target_seconds"], job["mode"] == "blog_shorts"
+        target = refresh.target_of(job) or {}
+        fix = cp.get("self_fix") or {}
+        checks = target.get("checks") or fix.get("checks") or ()   # 갱신 '바뀔 항목' 또는 스스로 고치기 지시
+        # 갱신은 원래 제목 유지(발행 글 제목을 바꾸면 검색 순위가 흔들림, 2026-12-03 결정), 새 글은 최근 제목과 다른 틀로
+        keep_title = (target.get("title") or "").strip() or None
+        recent = () if keep_title else db.recent_titles(self.conn, exclude_job_id=job_id)
+        must_read = (auto_refresh.auto_info(job) or {}).get("urls") or fix.get("urls") or ()   # 근거 변경·스스로 고치기 자료
+        # 자료는 따로 저장해, Gemini가 바빠 다시 시도할 때 페이지 읽기·법령·최근 변경 확인을 반복하지 않는다
+        gathered = cp.get("gathered")
+        given = cp.get("given_sources") or ()
+        if not gathered_usable(gathered, job["topic"], must_read, given=given):
+            gathered = gather_sources(self.svc, job["topic"], must_read, given=given)
+            db.save_checkpoint(self.conn, job_id, "gathered", gathered)
+        if api_pause.stale(cp.get("paused_at")) and "stale_ok" not in cp:
+            self._stale_gate(job, gathered)   # 7일 넘게 멈췄던 글: 바뀐 제도가 보이면 묻고 멈춤(_HeldForCheck)
+        cp["content"] = make_content(self.svc, job["topic"], seconds, checks=checks, must_read=must_read,
+                                     gathered=gathered, recent_titles=recent, keep_title=keep_title, given=given,
+                                     with_shorts=with_shorts)
+        db.save_checkpoint(self.conn, job_id, "content", cp["content"])
+        db.clear_checkpoint(self.conn, job_id, ("gathered", "news_gate"))   # 글에 자료가 함께 저장되므로 비움
+        cp.pop("gathered", None)
+        cp.pop("news_gate", None)                                         # 글이 바뀌었으니 뉴스 주제 판정도 새로
+        db.update_fields(self.conn, job_id, title=cp["content"]["content"]["title"])
+        if cp["content"].get("fallback_model"):
+            self._notify(f"[작업 {job_id}] 1순위 모델이 한도 초과·혼잡이라 예비 모델({cp['content']['model']})로 글을 썼습니다. "
+                         "승인 요청이 오면 품질을 꼭 확인해 주세요. 마음에 안 들면 취소 후 다시 쓰기를 요청하세요.")
+
+    def _shelve(self, job: dict[str, Any], reasons: list[str], expect_status: str,
+                nonce: str | None = None) -> bool:
+        """스스로 해결하지 못한 글을 보관하고 하루 요약에 남긴다."""
+        job_id = job["id"]
+        reason_text = "; ".join(str(r) for r in reasons if str(r).strip()) or "확인 미통과"
+        short = reason_text[:200]
+        note = f"보관함: {short}"
+        record = {
+            "at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "day": datetime.now(KST).date().isoformat(),
+            "from": expect_status,
+            "reasons": list(reasons),
+        }
+        if not db.shelve(self.conn, job_id, note, record, expect_status, nonce=nonce):
+            return False
+        digest.add(self.svc.settings.data_dir,
+                   f"작업 {job_id}번 '{job['topic']}': 보관했습니다({short}). 되살리려면 Claude에게 '{job_id}번 되살려 줘'")
+        if expect_status == "awaiting_approval":
+            msg_id = ((job.get("checkpoint") or {}).get("approval") or {}).get("message_id")
+            if msg_id:
+                try:
+                    self.svc.telegram.mark_done(msg_id, f"[작업 {job_id}] 보관함: {short}")
+                except Exception as exc:  # noqa: BLE001
+                    log.warning("작업 %s번 보관 메시지 표시 실패: %s", job_id, exc)
+        log.info("작업 %s번 보관(%s): %s", job_id, expect_status, short)
+        return True
+
+    def _self_check(self, job: dict[str, Any], cp: dict[str, Any]) -> str:
+        """음성·영상 제작 전 확인: pass / fix / shelved."""
+        job_id = job["id"]
+        if news_gate.origin(cp) and "news_gate" not in cp:
+            cp["news_gate"] = news_gate.evaluate(self.conn, job["topic"], cp, self.news_checker)
+            db.save_checkpoint(self.conn, job_id, "news_gate", cp["news_gate"])
+        dec = self_fix.decide(cp, lambda: self_fix.more_official_urls(self.svc, cp, job["topic"]))
+        prev = cp.get("self_fix") or {}
+        if dec.action == "pass":
+            if int(prev.get("count") or 0) > 0:
+                why = "; ".join(str(r) for r in (prev.get("reasons") or []) if str(r).strip())[:200] or "확인 미통과"
+                gate = cp.get("news_gate")
+                end = ("통과했습니다" if not gate or gate.get("ok") else
+                       "승인 대기에 두었습니다. 자동 발행 전 확인이 남았습니다")   # AI 확인 실패·새 분야
+                digest.add(self.svc.settings.data_dir,
+                           f"작업 {job_id}번 '{job['topic']}': 확인에서 막혀 스스로 고친 뒤 {end}({why})")
+            return "pass"
+        if dec.action == "shelve":
+            self._shelve(job, dec.reasons, "generating")
+            return "shelved"
+        record: dict[str, Any] = {
+            "count": int(prev.get("count") or 0) + 1,
+            "day": datetime.now(KST).date().isoformat(),
+            "reasons": dec.reasons,
+            "checks": dec.checks,
+            "urls": dec.urls,
+            "clear_media": bool(prev.get("clear_media")),
+        }
+        for key in ("held_day", "print"):
+            if prev.get(key):
+                record[key] = prev[key]
+        if not db.restart_content(self.conn, job_id, record, "generating"):
+            raise RuntimeError("다시 쓰기 상태로 바꾸지 못했습니다")
+        for stage in db.RESTART_STAGES:
+            cp.pop(stage, None)
+        cp["self_fix"] = record
+        log.info("작업 %s번 확인 미통과(%s회차 다시 쓰기): %s", job_id, record["count"], "; ".join(dec.reasons))
+        return "fix"
+
+    def fix_held(self) -> int | None:
+        """승인 대기에서 막힌 글을 최소 10분 간격으로 최대 1편씩 스스로 고치기 대기열에 넣거나 보관한다."""
+        if self.clock() < self._next_fix_held:
+            return None
+        self._next_fix_held = self.clock() + FIX_HELD_SECONDS
+        try:
+            today = datetime.now(KST).date().isoformat()
+            held_today = int(self.conn.execute(
+                "SELECT COUNT(*) FROM jobs WHERE json_extract(checkpoint, '$.self_fix.held_day') = ?",
+                (today,),
+            ).fetchone()[0])
+            for job in self.awaiting_jobs():
+                if not self_fix.applies(job):
+                    continue
+                cp = job.get("checkpoint") or {}
+                needed_urls = [False]
+
+                def _probe_urls() -> list[str]:
+                    needed_urls[0] = True
+                    return ["https://probe.invalid/"]
+
+                probe = self_fix.decide(cp, _probe_urls)
+                if probe.action == "pass":
+                    continue
+                draft = cp.get("draft") or {}
+                saved_print = draft.get("print")
+                post_id = draft.get("post_id") or job.get("post_id")
+                if not saved_print:
+                    db.save_checkpoint(self.conn, job["id"], "self_fix", {**(cp.get("self_fix") or {}), "edited": True})
+                    continue
+                if not post_id:
+                    continue
+                try:
+                    current_print = auto_refresh.fingerprint(self.svc.wp, post_id)
+                except Exception as exc:  # noqa: BLE001 - 못 읽으면 이번엔 건너뜀
+                    log.warning("작업 %s번 임시 글 지문 확인 실패(건너뜀): %s", job["id"], exc)
+                    continue
+                if current_print != saved_print:
+                    db.save_checkpoint(self.conn, job["id"], "self_fix", {**(cp.get("self_fix") or {}), "edited": True})
+                    continue
+                approval = cp.get("approval") or {}
+                nonce = approval.get("nonce")
+                if probe.action == "shelve":
+                    if self._shelve(job, probe.reasons, "awaiting_approval", nonce=nonce):
+                        return job["id"]
+                    continue
+                if held_today >= self_fix.HELD_PER_DAY:
+                    continue
+                dec = (self_fix.decide(cp, lambda: self_fix.more_official_urls(self.svc, cp, job["topic"]))
+                       if needed_urls[0] else probe)
+                if dec.action == "shelve":
+                    if self._shelve(job, dec.reasons, "awaiting_approval", nonce=nonce):
+                        return job["id"]
+                    continue
+                if dec.action != "fix":
+                    continue
+                prev = cp.get("self_fix") or {}
+                record = {
+                    "count": int(prev.get("count") or 0) + 1,
+                    "day": today,
+                    "held_day": today,
+                    "reasons": dec.reasons,
+                    "checks": dec.checks,
+                    "urls": dec.urls,
+                    "clear_media": True,
+                    "print": saved_print,
+                }
+                if db.restart_content(self.conn, job["id"], record, "awaiting_approval", nonce=nonce):
+                    msg_id = approval.get("message_id")
+                    if msg_id:
+                        try:
+                            self.svc.telegram.mark_done(msg_id, f"[작업 {job['id']}] 확인에서 막혀 스스로 고치는 중입니다.")
+                        except Exception as exc:  # noqa: BLE001
+                            log.warning("작업 %s번 수정 중 메시지 표시 실패: %s", job["id"], exc)
+                    log.info("작업 %s번 승인 대기 글 스스로 고치기 대기열 등록", job["id"])
+                    return job["id"]
+        except Exception:  # noqa: BLE001
+            log.exception("승인 대기 보류 글 스스로 고치기 오류")
+        return None
 
     def process(self, job: dict[str, Any]) -> None:
         """claim_next로 가져온 작업 한 건(상태 generating)을 승인 대기까지 진행한다."""
@@ -122,31 +300,26 @@ class Orchestrator:
             db.clear_checkpoint(self.conn, job_id, ("audio_check",))
             cp.pop("audio_check")
 
-        if "content" not in cp:
-            target = refresh.target_of(job) or {}
-            checks = target.get("checks") or ()   # 갱신이면 점검 장부의 '바뀔 항목'
-            # 갱신은 원래 제목 유지(발행 글 제목을 바꾸면 검색 순위가 흔들림, 2026-12-03 결정), 새 글은 최근 제목과 다른 틀로
-            keep_title = (target.get("title") or "").strip() or None
-            recent = () if keep_title else db.recent_titles(self.conn, exclude_job_id=job_id)
-            must_read = (auto_refresh.auto_info(job) or {}).get("urls") or ()   # 근거 변경 자동 갱신: 바뀐 페이지
-            # 자료는 따로 저장해, Gemini가 바빠 다시 시도할 때 페이지 읽기·법령·최근 변경 확인을 반복하지 않는다
-            gathered = cp.get("gathered")
-            given = cp.get("given_sources") or ()
-            if not gathered_usable(gathered, job["topic"], must_read, given=given):
-                gathered = gather_sources(self.svc, job["topic"], must_read, given=given)
-                db.save_checkpoint(self.conn, job_id, "gathered", gathered)
-            if api_pause.stale(cp.get("paused_at")) and "stale_ok" not in cp:
-                self._stale_gate(job, gathered)   # 7일 넘게 멈췄던 글: 바뀐 제도가 보이면 묻고 멈춤(_HeldForCheck)
-            cp["content"] = make_content(self.svc, job["topic"], seconds, checks=checks, must_read=must_read,
-                                         gathered=gathered, recent_titles=recent, keep_title=keep_title, given=given,
-                                         with_shorts=with_shorts)
-            db.save_checkpoint(self.conn, job_id, "content", cp["content"])
-            db.clear_checkpoint(self.conn, job_id, ("gathered", "news_gate"))   # 글에 자료가 함께 저장되므로 비움
-            cp.pop("news_gate", None)                                         # 글이 바뀌었으니 뉴스 주제 판정도 새로
-            db.update_fields(self.conn, job_id, title=cp["content"]["content"]["title"])
-            if cp["content"].get("fallback_model"):
-                self._notify(f"[작업 {job_id}] 1순위 모델이 한도 초과·혼잡이라 예비 모델({cp['content']['model']})로 글을 썼습니다. "
-                             "승인 요청이 오면 품질을 꼭 확인해 주세요. 마음에 안 들면 취소 후 다시 쓰기를 요청하세요.")
+        while True:
+            if "content" not in cp:
+                try:
+                    self._write_content(job, cp)
+                except (_HeldForCheck, ModelBusyError):
+                    raise
+                except Exception as exc:  # noqa: BLE001
+                    if api_pause.is_account_block(exc):
+                        raise
+                    if int((cp.get("self_fix") or {}).get("count") or 0) > 0 and "content" not in cp:
+                        self._shelve(job, [f"다시 쓰지 못함: {exc}"], "generating")
+                        return
+                    raise
+            if not any(k in cp for k in ("tts", "media", "draft")) and self_fix.applies(job):
+                check = self._self_check(job, cp)
+                if check == "fix":
+                    continue
+                if check == "shelved":
+                    return
+            break
         content = MasterContent.model_validate(cp["content"]["content"])
         sources = sources_from(cp["content"]["sources"])
 
@@ -178,8 +351,22 @@ class Orchestrator:
 
         current = db.get_job(self.conn, job_id)
         if "draft" not in cp:
+            fix = cp.get("self_fix") or {}
+            if fix.get("clear_media"):
+                old_post = current["post_id"]
+                if old_post and fix.get("print") and auto_refresh.fingerprint(self.svc.wp, old_post) != fix["print"]:
+                    self._shelve(job, ["고치는 사이 임시 글이 직접 수정돼 덮어쓰지 않음"], current["status"])
+                    return
+                # 실패하면 clear_media가 남은 채 작업이 멈춰, 다시 시도할 때 남은 사진부터 지운다
+                self.svc.wp.delete_job_media(job_id, draft_id=old_post)
+                cp["self_fix"] = {**fix, "clear_media": False}
+                db.save_checkpoint(self.conn, job_id, "self_fix", cp["self_fix"])
             cp["draft"] = make_draft(self.svc, job_id, content, sources, cp["media"], current["post_id"],
                                      kept_category=cp.get("kept_category"), extra_tags=news_gate.region_tags(cp))
+            try:
+                cp["draft"]["print"] = auto_refresh.fingerprint(self.svc.wp, cp["draft"]["post_id"])
+            except Exception as exc:  # noqa: BLE001
+                log.warning("작업 %s번 임시 글 지문 저장 실패: %s", job_id, exc)
             db.save_checkpoint(self.conn, job_id, "draft", cp["draft"])
             db.clear_checkpoint(self.conn, job_id, ("kept_category",))   # 한 번만 쓴다(다음 redraft가 새로 남김)
         post_id = cp["draft"]["post_id"]
@@ -230,6 +417,7 @@ class Orchestrator:
         self._remind_holds()
         job = db.claim_next(self.conn)
         if job is None:
+            self.fix_held()
             return None
         try:
             self.process(job)
@@ -1474,7 +1662,7 @@ class Orchestrator:
                 return now or job
             db.save_checkpoint(self.conn, job["id"], "news_gate", gate)
             log.info("작업 %s번 뉴스 주제 조건 다시 확인: %s", job["id"], "통과" if gate["ok"] else gate["reasons"])
-            if (cp.get("news_gate") or {}).get("ok") and not gate["ok"]:   # 통과였던 글이 오늘 막힘 → 한 번만 알림
+            if (cp.get("news_gate") or {}).get("ok") and not gate["ok"] and not self_fix.applies(now):   # 통과였던 글이 오늘 막힘 → 한 번만 알림
                 self._notify(f"[자동 발행 보류] 작업 {job['id']}번 {job['topic']}\n{news_gate.approval_line(gate)}\n"
                              "내용을 확인하고 고치거나 직접 [발행]을 눌러 주세요.")
         except Exception:  # noqa: BLE001
@@ -1710,10 +1898,13 @@ def run_forever(services: Services, stop: threading.Event | None = None) -> None
                     with _BOTTOM_LOCK:            # 자동 발행 알림을 잇달아 보내는 중 버튼이 끼지 않게
                         note = guard.run_if_due()
                         refreshed = guard.apply_refreshes()
+                        sent_digest = digest.send_if_due(settings.data_dir, services.telegram.send_text)
                     if note:
                         log.info("오늘의 발행: %s", note)
                     if refreshed:
                         log.info("%s", refreshed)
+                    if sent_digest:
+                        log.info("하루 요약 전송")
                 except Exception:  # noqa: BLE001
                     log.exception("오늘의 발행 확인 오류")
                 stop.wait(daily_guard.CHECK_SECONDS)

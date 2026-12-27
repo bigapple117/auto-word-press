@@ -150,10 +150,16 @@ def test_rejected_job_is_not_retried_same_day(guard):
     assert db.get_job(conn, a)["status"] == "awaiting_approval"
 
 
+def _mark_fact_hold(conn, job_id):
+    content = db.get_job(conn, job_id)["checkpoint"]["content"]
+    content["fact_check"] = {"hold": True, "remaining": ["문장"], "fixed": 0, "failed": False}
+    db.save_checkpoint(conn, job_id, "content", content)
+
+
 def test_skips_job_with_unchecked_facts(guard):
     g, orch, svc, conn = guard
-    svc.generator.hold_topics = {"A"}
     a, b = awaiting(orch, conn, "A", "B")
+    _mark_fact_hold(conn, a)
     assert db.get_job(conn, a)["checkpoint"]["content"]["fact_check"]["hold"] is True
     assert g.run_if_due(at(8, 0)) == f"자동 발행: 작업 {b}번"
     assert db.get_job(conn, a)["status"] == "awaiting_approval"
@@ -175,8 +181,8 @@ def test_given_requires_manual_publish(guard):
 
 def test_only_held_jobs_notifies_and_publishes_nothing(guard):
     g, orch, svc, conn = guard
-    svc.generator.hold_topics = {"A"}
     (a,) = awaiting(orch, conn, "A")
+    _mark_fact_hold(conn, a)
     assert g.run_if_due(at(8, 0)) == "사실 확인 보류 글만 있음"
     assert svc.wp.published == [] and db.get_job(conn, a)["status"] == "awaiting_approval"
     assert "사실 확인" in svc.telegram.texts[-1] and str(a) in svc.telegram.texts[-1]
@@ -185,8 +191,8 @@ def test_only_held_jobs_notifies_and_publishes_nothing(guard):
 
 def test_rejected_then_only_held_reports_failure_not_hold(guard, monkeypatch):
     g, orch, svc, conn = guard
-    svc.generator.hold_topics = {"B"}
     a, b = awaiting(orch, conn, "A", "B")
+    _mark_fact_hold(conn, b)
     monkeypatch.setattr(orch, "handle_decision", lambda d: "발행에 실패했습니다")
     assert g.run_if_due(at(8, 0)) == "자동 발행 실패"
     assert "실패" in svc.telegram.texts[-1] and "사실 확인" not in svc.telegram.texts[-1]

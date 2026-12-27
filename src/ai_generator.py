@@ -22,7 +22,7 @@ from google.genai import errors as genai_errors
 from google.genai import types
 from pydantic import BaseModel, Field, ValidationError
 
-from src import flex_stats
+from src import api_pause, blog_html, flex_stats, youtube_kit
 from src.config import Settings
 from src.link_check import check_action_links, home_links_overpromising
 from src.content_schema import (MasterContent, Shorts, paragraph_text, section_paragraphs,
@@ -43,7 +43,7 @@ BODY_SHORT_PROBLEM = "본문(문단·주의·요약 글자)"   # 분량 부족 �
 BODY_KEEP_PROBLEM = "[분량 유지]"                  # 다른 지적을 고칠 때 붙이는 분량 유지 안내
 MIN_BODY_CHARS = 1200          # 이보다 짧으면 다시 쓰게 함(얇은 글 방지)
 MAX_TIMEOUTS_PER_MODEL = 2      # 같은 모델에서 시간 초과가 이만큼 나면 예비 모델로
-MAX_SHORTS_REPAIRS = 2           # 쇼츠 길이만 틀렸을 때 대본만 고쳐 쓰는 횟수
+MAX_SHORTS_REPAIRS = 2           # 쇼츠 길이 또는 숫자를 고치는 단계별 최대 횟수
 NARRATION_PROBLEM = "쇼츠 내레이션 전체 길이"
 REQUEST_TIMEOUT_MS = 300_000
 # Flex 요청은 Google 대기열에서 1~15분 기다릴 수 있어 공식 문서 권장(10분 이상)대로 길게 잡는다.
@@ -147,6 +147,23 @@ _QUOTE_GAP = re.compile(r"\.{3,}|…|⋯|(?:\s/\s)")     # AI가 떨어진 구�
 def _fact_norm(text: str) -> str:
     """띄어쓰기·따옴표·마침표 차이를 무시하고 비교하려고 지운 글자."""
     return _FACT_DROP.sub("", unicodedata.normalize("NFKC", text))
+
+
+_UNIT_NUMBER = re.compile(r"(\d[\d,.]*)\s*(개월|년|월|일|주|시간|세|명|인|회|%|퍼센트)")
+
+
+def _unit_numbers(source: Shorts | str) -> set[str]:
+    """단위가 붙은 숫자('12개월', '65세')를 띄어쓰기·쉼표 없이 모은다."""
+    text = source if isinstance(source, str) else "\n".join(
+        [source.title, source.hook, *(s.narration for s in source.scenes),
+         *(f"{s.card.small}\n{s.card.big}" for s in source.scenes if s.card)])
+    return {n.replace(",", "").rstrip(".") + unit for n, unit in _UNIT_NUMBER.findall(text)}
+
+
+def _shorts_blog_facts(content: MasterContent) -> str:
+    return "\n".join([content.title, *(paragraph_text(p) for p in content.intro)] + [
+        "\n".join(section_texts(s)) for s in content.sections
+    ] + [f"{f.question} {f.answer}" for f in content.faq] + [paragraph_text(content.closing)])
 
 
 def _article_units(c: MasterContent) -> list[str]:
@@ -1387,13 +1404,62 @@ class ContentGenerator:
                                 [*result.warnings, *(f"{SHORTS_TITLE_WARNING}: {p}" for p in problems)],
                                 list(result.fixes))
 
+    def match_shorts(
+        self, result: GenerationResult, sources: Sequence[Source], target_seconds: int
+    ) -> GenerationResult:
+        """영상 제작 전 글과 다른 쇼츠 숫자를 줄인다. 남은 숫자는 업로드 전에 다시 검사한다."""
+        try:
+            best = result.content
+            html = blog_html.render_blog_html(best, sources)
+
+            def missing(content: MasterContent) -> list[str]:
+                items = youtube_kit.numbers_missing_from_post(content, html, all_digits=True)
+                return [item for item in items if item.startswith(("쇼츠 제목", "장면 ", "쇼츠 위쪽 질문"))]
+
+            original = remaining = missing(best)
+            if not remaining:
+                return result
+            blog_facts = _shorts_blog_facts(best)
+            low, high = narration_budget(target_seconds)
+            for _ in range(MAX_SHORTS_REPAIRS):
+                prompt = "\n\n".join([
+                    "다음 숫자는 블로그 글에 없다. 글에서 같은 대상을 같은 단위로 말한 숫자로만 바꾸고, "
+                    "그런 숫자가 없으면 숫자를 빼라: " + ", ".join(remaining),
+                    f"목표 {target_seconds}초, 모든 장면 narration 합계는 공백 포함 {low}~{high}자로 유지한다.",
+                    "[현재 대본]", best.shorts.model_dump_json(),
+                    "[블로그 글]", blog_facts,
+                ])
+                raw, _model = self._call_with_retry(prompt, schema=Shorts, system=SHORTS_SYSTEM_INSTRUCTION)
+                shorts = Shorts.model_validate_json(raw)
+                candidate, _ = tidy_shorts_cards(best.model_copy(update={"shorts": shorts}))
+                problems, _ = check_content(candidate, sources, target_seconds)
+                if problems:
+                    continue
+                numbers = missing(candidate)
+                new_units = _unit_numbers(candidate.shorts) - _unit_numbers(best.shorts)
+                if not new_units <= _unit_numbers(blog_facts):     # 글의 '12월'을 보고 '12개월'로 바꾼 경우 등
+                    continue
+                if set(numbers) < set(remaining):
+                    best, remaining = candidate, numbers
+                    if not remaining:
+                        break
+            if best is result.content:
+                return result
+            fixed = ", ".join(item for item in original if item not in remaining)
+            return GenerationResult(best, result.model, result.attempts, list(result.warnings),
+                                    [*result.fixes, f"쇼츠 대본의 숫자를 글에 맞춤: {fixed}"])
+        except Exception as exc:
+            if api_pause.is_account_block(exc):
+                raise
+            # 혼잡(ModelBusyError)도 여기서 끝낸다: 올리면 글쓰기부터 통째로 다시 하게 된다
+            log.warning("쇼츠 숫자 맞추기 실패: %s: %s", type(exc).__name__, exc)
+            return result
+
     def _repair_shorts(
         self, content: MasterContent, sources: Sequence[Source], target_seconds: int
     ) -> tuple[MasterContent, list[str], list[str]]:
         """쇼츠 길이만 틀렸을 때 대본만 다시 쓴다. 블로그 글은 그대로 둔다."""
-        blog_facts = "\n".join([content.title, *(paragraph_text(p) for p in content.intro)] + [
-            "\n".join(section_texts(s)) for s in content.sections
-        ] + [f"{f.question} {f.answer}" for f in content.faq] + [paragraph_text(content.closing)])
+        blog_facts = _shorts_blog_facts(content)
         problems, warnings = check_content(content, sources, target_seconds)
         for _ in range(MAX_SHORTS_REPAIRS):
             current = sum(len(sc.narration) for sc in content.shorts.scenes)

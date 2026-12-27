@@ -37,6 +37,7 @@ class FakeGenerator:
     def generate(self, topic, sources, seconds, news=(), checks=(), recent_titles=(), keep_title=None):
         self.calls += 1
         self.title_args = (list(recent_titles), keep_title)
+        self.last_checks = list(checks)
         return GenerationResult(MasterContent.model_validate(good_data()), self.model, 1, ["경고 하나"])
 
     def review(self, topic, sources, seconds, result):
@@ -96,9 +97,18 @@ class FakePicker:
 class FakeWP:
     def __init__(self):
         self.drafts = {}
+        self.titles = {}
         self.published = []
         self.fail_publish = 0
         self.uploads = []
+        self.deleted_media = []
+
+    def get_post_title(self, post_id):
+        if getattr(self, "fail_content", False):
+            raise RuntimeError("제목 조회 실패 시험")
+        if post_id in getattr(self, "edited_title", {}):
+            return self.edited_title[post_id]
+        return self.titles.get(post_id, "")
 
     def get_post_content(self, post_id):
         if getattr(self, "fail_content", False):
@@ -106,6 +116,10 @@ class FakeWP:
         if post_id in getattr(self, "edited", {}):              # 관리자 화면에서 직접 고친 본문
             return self.edited[post_id]
         return next(html for pid, html in self.drafts.values() if pid == post_id)
+
+    def delete_job_media(self, job_id, draft_id=None):
+        self.deleted_media.append(job_id)
+        return []
 
     def upload_media(self, path, job_id, index, alt="", caption=""):
         self.uploads.append((job_id, index))
@@ -125,6 +139,7 @@ class FakeWP:
         self.last_categories = categories
         pid = post_id or self.drafts.get(job_id, (500 + job_id,))[0]
         self.drafts[job_id] = (pid, html)
+        self.titles[pid] = title
         return WPPost(pid, "draft", f"https://jalcheck.com/?p={pid}")
 
     def publish(self, job_id, post_id):

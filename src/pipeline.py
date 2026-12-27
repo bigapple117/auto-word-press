@@ -252,6 +252,9 @@ def make_content(svc: Services, topic: str, target_seconds: int, checks: Sequenc
         result, fact = svc.generator.fact_check(topic, sources, target_seconds, result)
     if with_shorts:     # 질문은 영상 화면에 박히고 제목은 업로드에 쓰여, 영상을 만들기 전에 확인(영상 없는 글은 부르지 않음)
         result = svc.generator.polish_shorts_title(result)
+        match_shorts = getattr(svc.generator, "match_shorts", None)
+        if match_shorts and not getattr(fact, "hold", False):     # 보류 글은 다시 쓰거나 보관하므로 비용을 쓰지 않음
+            result = match_shorts(result, sources, target_seconds)
     warnings = list(result.warnings)
     fallback = result.model != svc.settings.gemini_model
     if fallback:

@@ -437,6 +437,76 @@ def clear_checkpoint(conn: sqlite3.Connection, job_id: int, stages: tuple[str, .
                      (json.dumps(checkpoint, ensure_ascii=False), _now(), job_id))
 
 
+RESTART_STAGES = (
+    "content", "tts", "media", "video", "audio_check",
+    "draft", "approval", "kept_category", "news_gate", "gathered",
+)
+
+
+def restart_content(
+    conn: sqlite3.Connection,
+    job_id: int,
+    record: dict[str, Any],
+    expect_status: str,
+    nonce: str | None = None,
+) -> bool:
+    """글을 처음부터 다시 쓰도록 한 트랜잭션으로 체크포인트를 비우고 self_fix 기록을 남긴다.
+    상태가 expect_status(generating·awaiting_approval)이고 nonce가 일치할 때만 바꾼다."""
+    if expect_status not in ("generating", "awaiting_approval"):
+        return False
+    payload = json.loads(json.dumps(record, ensure_ascii=False))
+    with _write(conn):
+        row = conn.execute("SELECT status, checkpoint FROM jobs WHERE id = ?", (job_id,)).fetchone()
+        if row is None or row["status"] != expect_status:
+            return False
+        cp = json.loads(row["checkpoint"])
+        if nonce is not None and (cp.get("approval") or {}).get("nonce") != nonce:
+            return False
+        if cp.get("manual_publish"):     # 확인하는 사이 사용자가 직접 발행하기로 정한 글
+            return False
+        for stage in RESTART_STAGES:
+            cp.pop(stage, None)
+        cp["self_fix"] = payload
+        if expect_status == "generating":
+            conn.execute(
+                "UPDATE jobs SET checkpoint = ?, updated_at = ? WHERE id = ?",
+                (json.dumps(cp, ensure_ascii=False), _now(), job_id),
+            )
+        else:
+            conn.execute(
+                "UPDATE jobs SET status = 'queued', error = NULL, checkpoint = ?, updated_at = ? WHERE id = ?",
+                (json.dumps(cp, ensure_ascii=False), _now(), job_id),
+            )
+        return True
+
+
+def shelve(
+    conn: sqlite3.Connection,
+    job_id: int,
+    note: str,
+    record: dict[str, Any],
+    expect_status: str,
+    nonce: str | None = None,
+) -> bool:
+    """스스로 해결하지 못한 글을 보관(failed + checkpoint.shelved)한다. 다른 체크포인트는 유지해 retry로 되살릴 수 있다."""
+    if expect_status not in (*RUNNING_STATUSES, "awaiting_approval"):
+        return False
+    payload = json.loads(json.dumps(record, ensure_ascii=False))
+    with _write(conn):
+        row = conn.execute("SELECT status, checkpoint FROM jobs WHERE id = ?", (job_id,)).fetchone()
+        if row is None or row["status"] != expect_status:
+            return False
+        cp = json.loads(row["checkpoint"])
+        if nonce is not None and (cp.get("approval") or {}).get("nonce") != nonce:
+            return False
+        cp["shelved"] = payload
+        conn.execute(
+            "UPDATE jobs SET status = 'failed', error = ?, checkpoint = ?, updated_at = ? WHERE id = ?",
+            (note, json.dumps(cp, ensure_ascii=False), _now(), job_id),
+        )
+        return True
+
+
 def update_fields(conn: sqlite3.Connection, job_id: int, **values: Any) -> None:
     """제목·영상 경로 같은 결과 칸을 채운다. 상태·글 번호는 여기서 바꾸지 않는다."""
     allowed = {"title", "video_path"}

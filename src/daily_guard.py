@@ -60,7 +60,8 @@ def fact_hold(job: dict[str, Any]) -> bool:
 
 
 def _manual_publish(job: dict[str, Any]) -> bool:
-    return bool((job.get("checkpoint") or {}).get("manual_publish"))
+    cp = job.get("checkpoint") or {}
+    return bool(cp.get("manual_publish") or cp.get("shelved"))
 
 
 def auto_hold(job: dict[str, Any]) -> bool:
