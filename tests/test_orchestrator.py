@@ -1186,8 +1186,11 @@ def test_auto_upload_skipped_when_numbers_differ(env):
     svc.youtube = FakeYouTube()
     job_id = _publish(env, edit=True)
     assert svc.youtube.calls == []
-    warn, title, desc, clip = svc.telegram.texts
-    assert "확인 필요" in warn and "자동으로 올리지 않았습니다" in svc.telegram.videos[0][1]
+    # 유튜브 제목·설명은 보내지 않고 클립 설명 1건만 + 영상 캡션에 사유 안내
+    assert len(svc.telegram.texts) == 1
+    caption = svc.telegram.videos[0][1]
+    assert "숫자가 달라 자동으로 건너뛰었습니다(" in caption and "장면 1: 1,200" in caption
+    assert "직접 올려" not in caption
     assert "youtube" not in db.get_job(conn, job_id)["checkpoint"]
 
 
@@ -1206,32 +1209,54 @@ def test_auto_upload_compares_single_digits(env):
     assert svc.youtube.calls == []
 
 
-def test_auto_upload_skipped_when_number_check_fails(env):
+def test_auto_upload_queued_when_number_check_fails_on_publish(env):
     orch, svc, conn, _ = env
     svc.youtube = FakeYouTube()
-    _publish(env, fail_content=True)
-    assert svc.youtube.calls == [] and "대조하지 못해" in svc.telegram.videos[0][1]
-    assert len(svc.telegram.texts) == 3      # 제목·설명·클립 설명(직접 올리기)
+    svc.clip = FakeClip()
+    job_id = _publish(env, fail_content=True)
+    assert svc.youtube.calls == []
+    cp = db.get_job(conn, job_id)["checkpoint"]
+    assert cp["youtube"]["state"] == "queued"
+    assert cp["clip"]["state"] == "queued"
+    assert len(svc.telegram.texts) == 1      # 클립 설명만(유튜브 제목·설명 없음)
+    assert "직접 올려" not in svc.telegram.videos[0][1]
 
 
-def test_auto_upload_failure_falls_back_to_manual_and_never_retries(env):
+def test_auto_upload_failure_notifies_shortly_and_records_queued_at(env):
     orch, svc, conn, _ = env
-    from src.youtube_upload import YouTubeError
-    svc.youtube = FakeYouTube(fail=YouTubeError("업로드 실패 403: quotaExceeded"))
+    from src.youtube_upload import YouTubeError, YouTubeNotSentError
+    # 1) PUT 시작 전 실패(YouTubeNotSentError) -> not_sent=True + 30분 뒤 재시도 안내
+    svc.youtube = FakeYouTube(fail=YouTubeNotSentError("업로드 시작 실패 403: quotaExceeded"))
     job_id = _publish(env)
+    orig_at = db.get_job(conn, job_id)["checkpoint"]["youtube"]["at"]
     svc.telegram.texts.clear()
     svc.telegram.videos.clear()
     assert orch.finish_upload(job_id) is None
     assert len(svc.youtube.calls) == 1
-    fail, title, desc = svc.telegram.texts
-    assert "quotaExceeded" in fail and "먼저 확인" in fail and "위 영상" not in fail and title == good_data()["shorts"]["title"]
-    assert svc.telegram.videos and svc.telegram.videos[0][0] == "short.mp4"   # 영상 파일도 다시 보냄
+    assert len(svc.telegram.texts) == 1
+    fail = svc.telegram.texts[0]
+    assert "quotaExceeded" in fail and "30분쯤 뒤 한 번 더 올립니다" in fail and "직접 올리지 않으셔도 됩니다" in fail
+    assert "직접 올려" not in fail
+    assert svc.telegram.videos == []         # 영상·제목·설명 재전송 없음
     yt = db.get_job(conn, job_id)["checkpoint"]["youtube"]
-    assert yt["state"] == "failed" and isinstance(yt["started_at"], int)
+    assert yt["state"] == "failed" and yt["not_sent"] is True and isinstance(yt["started_at"], int) and yt["queued_at"] == orig_at
     svc.youtube.fail = None
     orch.send_upload_kit(job_id, "https://jalcheck.com/x/")
     assert orch.finish_upload(job_id) is None
     assert len(svc.youtube.calls) == 1 and "끝나지 않았습니다" in svc.telegram.videos[-1][1]
+    assert "직접 올려" not in svc.telegram.videos[-1][1]
+
+    # 2) PUT 시작 뒤 불확실 실패(YouTubeError) -> not_sent 없음 + 재시도 안 함 안내
+    svc.telegram.requests.clear()
+    svc.youtube = FakeYouTube(fail=YouTubeError("업로드 중 연결 오류: ConnectionError"))
+    job2 = _publish(env)
+    svc.telegram.texts.clear()
+    svc.telegram.videos.clear()
+    assert orch.finish_upload(job2) is None
+    yt2 = db.get_job(conn, job2)["checkpoint"]["youtube"]
+    assert yt2["state"] == "failed" and "not_sent" not in yt2
+    assert len(svc.telegram.texts) == 1 and svc.telegram.videos == []
+    assert "올라갔는지 자동으로 확인합니다. 중복을 막기 위해 다시 올리지는 않습니다" in svc.telegram.texts[0]
 
 
 def test_auto_upload_not_repeated_after_crash_mid_upload(env):
@@ -1267,8 +1292,10 @@ def test_finish_upload_rechecks_numbers_before_upload(env):
     assert orch.finish_upload(job_id) is None and svc.youtube.calls == []
     yt = db.get_job(conn, job_id)["checkpoint"]["youtube"]
     assert yt["state"] == "skipped" and "started_at" not in yt
-    assert "올리기 직전 확인" in svc.telegram.texts[0] and "위 영상" not in svc.telegram.texts[0] and len(svc.telegram.texts) == 3
-    assert svc.telegram.videos and svc.telegram.videos[0][0] == "short.mp4"   # 영상 파일도 다시 보냄
+    assert len(svc.telegram.texts) == 1
+    assert "올리기 직전 확인" in svc.telegram.texts[0] and "건너뛰고 다음 쇼츠로" in svc.telegram.texts[0]
+    assert "직접 올려" not in svc.telegram.texts[0]
+    assert svc.telegram.videos == []         # 영상·제목·설명 재전송 없음
     assert orch.finish_upload(job_id) is None                    # 다시 꺼내도 안 올림
 
 
@@ -1288,13 +1315,12 @@ def test_finish_upload_ledger_failure_keeps_queued_and_no_manual_prompt(env, mon
 
 
 def test_recover_youtube_uploads_marks_failed_and_notifies(env):
-    from src.orchestrator import CHECK_STUDIO
     orch, svc, conn, _ = env
     svc.youtube = FakeYouTube()
     stuck_id = db.create_job(conn, "멈춘 쇼츠")
     queued_id = db.create_job(conn, "대기 쇼츠")
     done_id = db.create_job(conn, "끝난 쇼츠")
-    stuck = {"state": "uploading", "post_url": "https://jalcheck.com/post-1/", "at": 100}
+    stuck = {"state": "uploading", "post_url": "https://jalcheck.com/post-1/", "started_at": 100, "queued_at": 50, "at": 100}
     queued = {"state": "queued", "post_url": "https://jalcheck.com/post-2/", "at": 200}
     done = {"state": "done", "video_id": "VID99", "url": "https://youtube.com/shorts/VID99", "at": 300}
     db.save_checkpoint(conn, stuck_id, "youtube", stuck)
@@ -1305,10 +1331,12 @@ def test_recover_youtube_uploads_marks_failed_and_notifies(env):
     assert orch.recover_youtube_uploads() == [stuck_id]
     yt = db.get_job(conn, stuck_id)["checkpoint"]["youtube"]
     assert yt["state"] == "failed" and yt["post_url"] == "https://jalcheck.com/post-1/"
+    assert yt["started_at"] == 100 and yt["queued_at"] == 50
     assert "다시 시작됐습니다" in yt["error"] and isinstance(yt["at"], int) and yt["at"] >= 100
     assert len(svc.telegram.texts) == 1
     assert f"[작업 {stuck_id}] 유튜브 자동 업로드 도중 실행기가 다시 시작됐습니다" in svc.telegram.texts[0]
-    assert CHECK_STUDIO in svc.telegram.texts[0] and "업로드 안내 메시지" in svc.telegram.texts[0]
+    assert "올라갔는지 자동으로 확인합니다. 중복을 막기 위해 다시 올리지는 않습니다" in svc.telegram.texts[0]
+    assert "not_sent" not in yt and "직접 올려" not in svc.telegram.texts[0]
     assert svc.youtube.calls == []
     assert db.get_job(conn, queued_id)["checkpoint"]["youtube"] == queued
     assert db.get_job(conn, done_id)["checkpoint"]["youtube"] == done
@@ -1377,10 +1405,11 @@ def test_run_forever_recovers_stuck_youtube_upload_on_start(env, monkeypatch):
     orch.run_once()
     req2 = svc.telegram.requests[-1][1]
     assert orch.handle_decision(decision(queued_id, "publish", req2.nonce)) == "발행했습니다"
-    # 멈춘 작업은 전날 시작(오늘 횟수·간격에 영향 없음)
+    # 멈춘 작업은 4일 전 시작(3일 초과라 자동 재시도 대상 아님, 오늘 횟수·간격에도 영향 없음)
     kst = ZoneInfo("Asia/Seoul")
     now_due = datetime(2026, 12, 26, 21, 30, tzinfo=kst).timestamp()
-    db.save_checkpoint(conn, stuck_id, "youtube", {"state": "uploading", "started_at": int(now_due) - 86400,
+    stuck_started = int(now_due) - 4 * 86400
+    db.save_checkpoint(conn, stuck_id, "youtube", {"state": "uploading", "started_at": stuck_started,
                                                    "post_url": "https://jalcheck.com/post-1/", "at": 1})
     db.save_checkpoint(conn, queued_id, "youtube", {"state": "queued", "post_url": "https://jalcheck.com/post-2/", "at": 2})
     svc.telegram.texts.clear()
@@ -1405,11 +1434,11 @@ def test_run_forever_recovers_stuck_youtube_upload_on_start(env, monkeypatch):
         worker.join(timeout=5)
     assert not worker.is_alive()
     assert db.get_job(conn, stuck_id)["checkpoint"]["youtube"]["state"] == "failed"
-    assert db.get_job(conn, stuck_id)["checkpoint"]["youtube"]["started_at"] == int(now_due) - 86400
+    assert db.get_job(conn, stuck_id)["checkpoint"]["youtube"]["started_at"] == stuck_started
     assert db.get_job(conn, queued_id)["checkpoint"]["youtube"]["state"] == "done"
-    assert len(svc.youtube.calls) == 1                               # 멈춘 작업은 다시 올리지 않음
+    assert len(svc.youtube.calls) == 1                               # 3일 넘은 멈춘 작업은 다시 올리지 않음
     assert any(f"[작업 {stuck_id}] 유튜브 자동 업로드 도중 실행기가 다시 시작됐습니다" in t
-               and orchestrator.CHECK_STUDIO in t for t in svc.telegram.texts)
+               and "직접 올려" not in t for t in svc.telegram.texts)
 
 
 def test_run_forever_youtube_thread_survives_recovery_failure(env, monkeypatch):
@@ -1582,32 +1611,36 @@ def test_next_youtube_job_public_lock_flow(env):
     assert orch2.next_youtube_job(first + 240) == q1
 
 
-def test_youtube_failure_and_skip_survive_video_send_error(env):
+def test_youtube_failure_and_skip_do_not_resend_video_and_survive_notice_error(env):
     from src.youtube_upload import YouTubeError
 
     orch, svc, conn, _ = env
-    # 1) 업로드 실패 시 영상 재전송이 실패해도 장부(failed)·글 안내는 정상 저장·전송
+    # 1) 업로드 실패 시 영상·제목·설명을 재전송하지 않고, 알림 전송이 실패해도 장부(failed)는 정상 저장
     svc.youtube = FakeYouTube(fail=YouTubeError("일시 실패"))
     j_fail = _publish(env)
     svc.telegram.texts.clear()
+    svc.telegram.videos.clear()
     svc.telegram.fail_video = True
     assert orch.finish_upload(j_fail) is None
     yt_fail = db.get_job(conn, j_fail)["checkpoint"]["youtube"]
     assert yt_fail["state"] == "failed" and isinstance(yt_fail["started_at"], int)
-    assert len(svc.telegram.texts) == 3 and "위 영상" not in svc.telegram.texts[0]
+    assert len(svc.telegram.texts) == 1 and svc.telegram.videos == []
+    assert "직접 올려" not in svc.telegram.texts[0]
 
-    # 2) 건너뜀(숫자 불일치) 시 영상 재전송이 실패해도 장부(skipped)·글 안내는 정상 저장·전송
+    # 2) 건너뜀(숫자 불일치) 시 영상·제목·설명을 재전송하지 않고 짧은 글 안내 1건만
     svc.telegram.fail_video = False
     svc.telegram.requests.clear()
     svc.youtube = FakeYouTube()
     j_skip = _publish(env)
     svc.wp.edited = {db.get_job(conn, j_skip)["post_id"]: "<p>고친 본문</p>"}
     svc.telegram.texts.clear()
+    svc.telegram.videos.clear()
     svc.telegram.fail_video = True
     assert orch.finish_upload(j_skip) is None
     yt_skip = db.get_job(conn, j_skip)["checkpoint"]["youtube"]
     assert yt_skip["state"] == "skipped" and "started_at" not in yt_skip
-    assert len(svc.telegram.texts) == 3 and "위 영상" not in svc.telegram.texts[0]
+    assert len(svc.telegram.texts) == 1 and svc.telegram.videos == []
+    assert "건너뛰고 다음 쇼츠로" in svc.telegram.texts[0] and "직접 올려" not in svc.telegram.texts[0]
 
 
 # ── 리뷰 7건 회귀 테스트 ────────────────────────────────────────────
@@ -1904,8 +1937,8 @@ def test_youtube_stops_after_2130_while_clip_runs_until_2200(env):
     assert orch.next_clip_job(t(22, 0, 0)) is None
 
 
-def test_recover_youtube_uploads_sends_video_only_when_record_succeeds(env, monkeypatch, tmp_path):
-    """6번 회귀: recover_youtube_uploads는 장부 기록에 성공했을 때만 영상을 다시 보내고 글 안내는 유지."""
+def test_recover_youtube_uploads_never_resends_video_and_notifies(env, monkeypatch, tmp_path):
+    """6번 회귀: recover_youtube_uploads는 영상을 재전송하지 않고 짧은 글 안내만 보낸다."""
     orch, svc, conn, _ = env
     svc.youtube = FakeYouTube()
     first = db.create_job(conn, "첫째 멈춤")
@@ -1931,11 +1964,9 @@ def test_recover_youtube_uploads_sends_video_only_when_record_succeeds(env, monk
     svc.telegram.videos = []
 
     assert orch.recover_youtube_uploads() == [second]
-    # 영상은 기록에 성공한 second만 전송
-    assert [name for name, _ in svc.telegram.videos] == ["v2.mp4"]
-    # 글 안내는 원래 동작대로 first·second 모두 전송
-    assert any(f"[작업 {first}]" in t for t in svc.telegram.texts)
-    assert any(f"[작업 {second}]" in t for t in svc.telegram.texts)
+    assert svc.telegram.videos == []
+    assert any(f"[작업 {first}]" in t and "직접 올려" not in t for t in svc.telegram.texts)
+    assert any(f"[작업 {second}]" in t and "직접 올려" not in t for t in svc.telegram.texts)
 
 
 def test_run_forever_youtube_thread_retries_db_connect_and_respects_stop(env, monkeypatch, caplog):
@@ -2046,7 +2077,8 @@ def test_clip_not_queued_when_numbers_differ(env):
     svc.clip = FakeClip()
     job_id = _publish(env, edit=True)
     assert "clip" not in db.get_job(conn, job_id)["checkpoint"]
-    assert "네이버 클립에는 자동으로 올리지 않습니다" in svc.telegram.videos[0][1]
+    assert "숫자가 달라 자동으로 건너뛰었습니다" in svc.telegram.videos[0][1]
+    assert "직접 올려" not in svc.telegram.videos[0][1]
 
 
 def test_clip_failure_never_retries(env):
@@ -2056,7 +2088,8 @@ def test_clip_failure_never_retries(env):
     job_id = _publish(env)
     svc.telegram.texts.clear()
     assert orch.finish_clip(job_id) == "failed"
-    assert "먼저 확인" in svc.telegram.texts[0] and "넘어가지 않았습니다" in svc.telegram.texts[0]
+    assert "넘어가지 않았습니다" in svc.telegram.texts[0] and "건너뛰고 다음 쇼츠로" in svc.telegram.texts[0]
+    assert "직접 올려" not in svc.telegram.texts[0]
     svc.clip.fail = None
     assert orch.finish_clip(job_id) is None and len(svc.clip.calls) == 1
     assert orch.next_clip_job() is None
@@ -2163,11 +2196,13 @@ def test_clip_reannounce_shows_state_and_recover_stuck_upload(env):
     job_id = _publish(env)
     db.save_checkpoint(conn, job_id, "clip", {"state": "uploading", "started_at": 1, "at": 1})
     orch.send_upload_kit(job_id, "https://jalcheck.com/x/")
-    assert "먼저 확인" in svc.telegram.videos[-1][1]              # 직접 올리라고만 하지 않음(중복 방지)
+    assert "끝나지 않아" in svc.telegram.videos[-1][1] and "직접 올려" not in svc.telegram.videos[-1][1]
     svc.telegram.texts.clear()
     assert orch.recover_clip_uploads() == [job_id]               # 실행기 재시작 때 멈춘 업로드를 알림
     assert db.get_job(conn, job_id)["checkpoint"]["clip"]["state"] == "failed"
-    assert "다시 시작됐습니다" in svc.telegram.texts[0] and orch.recover_clip_uploads() == []
+    assert "다시 시작됐습니다" in svc.telegram.texts[0] and "건너뛰고 다음 쇼츠로" in svc.telegram.texts[0]
+    assert "직접 올려" not in svc.telegram.texts[0]
+    assert orch.recover_clip_uploads() == []
     assert db.clip_states(conn) == {job_id: db.get_job(conn, job_id)["checkpoint"]["clip"]}
 
 
@@ -2625,3 +2660,445 @@ def test_pick_next_clip_waits_for_any_queued_retry_after():
         2: {"state": "queued", "at": first - 500},
     }
     assert pick_next(only_failed, first, 2, gap) == 2
+
+
+# ── B: 글을 못 읽은 경우(check_failed_at) + C: 유튜브 실패 확인·재시도 ──
+def test_finish_upload_and_clip_defer_when_post_unreadable_then_skip_after_24h(env, monkeypatch):
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    from src import orchestrator as orch_mod
+
+    kst = ZoneInfo("Asia/Seoul")
+    t0 = datetime(2026, 12, 26, 12, 0, tzinfo=kst).timestamp()
+    now_box = {"t": t0}
+    monkeypatch.setattr(orch_mod.time, "time", lambda: now_box["t"])
+
+    orch, svc, conn, _ = env
+    svc.youtube = FakeYouTube()
+    svc.clip = FakeClip()
+    job_id = _publish(env, fail_content=True)
+    # 발행 직후 둘 다 queued
+    assert db.get_job(conn, job_id)["checkpoint"]["youtube"]["state"] == "queued"
+    assert db.get_job(conn, job_id)["checkpoint"]["clip"]["state"] == "queued"
+
+    # at·not_before·retry_after 보존 확인을 위해 필드 설정
+    yt_init = {
+        "state": "queued", "post_url": "https://jalcheck.com/p/",
+        "at": 111, "not_before": "2026-12-26", "retry_after": int(t0) - 10,
+    }
+    clip_init = {
+        "state": "queued", "post_url": "https://jalcheck.com/p/",
+        "at": 222, "not_before": "2026-12-26", "retry_after": int(t0) - 10,
+    }
+    db.save_checkpoint(conn, job_id, "youtube", yt_init)
+    db.save_checkpoint(conn, job_id, "clip", clip_init)
+    svc.telegram.texts.clear()
+    svc.telegram.videos.clear()
+
+    # 1) 첫 대조 실패: skipped로 안 끝나고 queued 유지 + check_failed_at·check_retry_after(+30분) 기록 + 기존 필드 보존 + 알림 없음
+    assert orch.finish_upload(job_id) is None
+    assert orch.finish_clip(job_id) == "queued"
+    assert svc.youtube.calls == [] and svc.clip.calls == [] and svc.telegram.texts == []
+    yt1 = db.get_job(conn, job_id)["checkpoint"]["youtube"]
+    cl1 = db.get_job(conn, job_id)["checkpoint"]["clip"]
+    assert yt1 == {**yt_init, "check_failed_at": int(t0), "check_retry_after": int(t0) + 1800}
+    assert cl1 == {**clip_init, "check_failed_at": int(t0), "check_retry_after": int(t0) + 1800}
+
+    # 2) check_retry_after 전에는 이 작업만 건너뛰어 다음 작업이 선택됨(at·not_before·retry_after 의미 유지)
+    from src.clip_upload import pick_queued
+    other_states = {
+        job_id: yt1,
+        999: {"state": "queued", "at": 500, "not_before": "2026-12-26"},
+    }
+    assert pick_queued(other_states, t0 + 1799, kst) == 999
+    assert pick_queued(other_states, t0 + 1800, kst) == job_id
+
+    # 3) 23시간 뒤에도 계속 실패: 여전히 queued, 처음 실패 시각(t0) 유지, check_retry_after 갱신
+    now_box["t"] = t0 + 23 * 3600
+    assert orch.finish_upload(job_id) is None
+    assert orch.finish_clip(job_id) == "queued"
+    yt23 = db.get_job(conn, job_id)["checkpoint"]["youtube"]
+    cl23 = db.get_job(conn, job_id)["checkpoint"]["clip"]
+    assert yt23["check_failed_at"] == int(t0) and yt23["check_retry_after"] == int(now_box["t"]) + 1800
+    assert cl23["check_failed_at"] == int(t0) and cl23["check_retry_after"] == int(now_box["t"]) + 1800
+    assert svc.telegram.texts == []
+
+    # 4) 대조에 성공하면 check_failed_at·check_retry_after를 지우고 업로드 진행
+    now_box["t"] = t0 + 23 * 3600 + 1800
+    svc.wp.fail_content = False
+    assert orch.finish_upload(job_id) == "https://youtube.com/shorts/VID123"
+    assert orch.finish_clip(job_id) == "drafted"
+    yt_done = db.get_job(conn, job_id)["checkpoint"]["youtube"]
+    cl_done = db.get_job(conn, job_id)["checkpoint"]["clip"]
+    assert yt_done["state"] == "done" and "check_failed_at" not in yt_done and "check_retry_after" not in yt_done
+    assert cl_done["state"] == "drafted" and "check_failed_at" not in cl_done and "check_retry_after" not in cl_done
+
+    # 5) 24시간 넘게 계속 실패하면 그때만 skipped + 짧은 포기 안내(영상·제목·설명 재전송 없음)
+    svc.telegram.requests.clear()
+    now_box["t"] = t0
+    job2 = _publish(env, fail_content=True)
+    svc.telegram.texts.clear()
+    svc.telegram.videos.clear()
+    assert orch.finish_upload(job2) is None
+    assert orch.finish_clip(job2) == "queued"
+    now_box["t"] = t0 + 24 * 3600
+    assert orch.finish_upload(job2) is None
+    assert orch.finish_clip(job2) == "skipped"
+    assert db.get_job(conn, job2)["checkpoint"]["youtube"]["state"] == "skipped"
+    assert db.get_job(conn, job2)["checkpoint"]["clip"]["state"] == "skipped"
+    assert len(svc.telegram.texts) == 2 and svc.telegram.videos == []
+    assert all("24시간 넘게" in t and "건너뛰고 다음 쇼츠로" in t and "직접 올려" not in t for t in svc.telegram.texts)
+
+
+def test_finish_upload_clears_check_failed_before_order_recheck(env, monkeypatch):
+    """대조를 통과하면 순서 재확인에서 밀려 반환되더라도 옛 check_failed_at·check_retry_after는 지워진다."""
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    from src import orchestrator as orch_mod
+
+    kst = ZoneInfo("Asia/Seoul")
+    now = datetime(2026, 12, 26, 15, 0, tzinfo=kst).timestamp()
+    monkeypatch.setattr(orch_mod.time, "time", lambda: now)
+
+    orch, svc, conn, _ = env
+    svc.youtube = FakeYouTube()
+    j1 = _publish(env)
+    svc.telegram.requests.clear()
+    j2 = _publish(env)
+    db.save_checkpoint(conn, j1, "youtube", {
+        "state": "queued", "post_url": "https://jalcheck.com/1/", "at": 100,
+        "check_failed_at": int(now) - 3600, "check_retry_after": int(now) - 10,
+    })
+    db.save_checkpoint(conn, j2, "youtube", {"state": "queued", "post_url": "https://jalcheck.com/2/", "at": 200})
+
+    real_check = orch.shorts_number_check
+    monkeypatch.setattr(orch, "shorts_number_check", lambda c, p, strict=False: (
+        db.queue_youtube_jobs(conn, [j2], first=True, now=int(now)),
+        real_check(c, p, strict=strict),
+    )[1])
+    assert orch.finish_upload(j1) is None
+    assert svc.youtube.calls == []
+    yt1 = db.get_job(conn, j1)["checkpoint"]["youtube"]
+    assert yt1["state"] == "queued" and yt1["at"] == 100
+    assert "check_failed_at" not in yt1 and "check_retry_after" not in yt1
+
+
+def test_finish_upload_check_failed_at_uses_cas(env, monkeypatch):
+    """유튜브 check_failed_at 기록은 save_youtube_if로 하여 동시 변경을 덮어쓰지 않는다."""
+    orch, svc, conn, _ = env
+    svc.youtube = FakeYouTube()
+    job_id = _publish(env, fail_content=True)
+    real_check = orch.shorts_number_check
+
+    def race_check(content, post_id, strict=False):
+        res = real_check(content, post_id, strict=strict)
+        db.queue_youtube_jobs(conn, [job_id], not_before="2026-12-30", now=9999)
+        return res
+
+    monkeypatch.setattr(orch, "shorts_number_check", race_check)
+    assert orch.finish_upload(job_id) is None
+    yt = db.get_job(conn, job_id)["checkpoint"]["youtube"]
+    assert yt["state"] == "queued" and yt["not_before"] == "2026-12-30" and "check_failed_at" not in yt
+
+
+def test_reconcile_youtube_not_sent_and_uncertain_branches(env):
+    from datetime import datetime, timezone
+    from src.youtube_upload import YouTubeError
+
+    orch, svc, conn, _ = env
+    iso = lambda ts: datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    t0 = datetime(2026, 12, 26, 10, 0, tzinfo=timezone.utc).timestamp()
+    t30 = t0 + 30 * 60
+
+    # youtube=None이면 아무것도 안 함
+    assert orch.reconcile_youtube_uploads(now=t30) == []
+
+    # 대상이 없으면 recent_videos를 조회하지 않음
+    svc.youtube = FakeYouTube()
+    assert orch.reconcile_youtube_uploads(now=t30) == []
+    assert svc.youtube.recent_calls == 0
+
+    def make_failed(started_at, queued_at=100, retries=0, not_before=None, reconciled=False,
+                    not_sent=False, custom_title=None):
+        svc.telegram.requests.clear()
+        jid = _publish(env)
+        if custom_title is not None:
+            cp = db.get_job(conn, jid)["checkpoint"]["content"]
+            cp["content"]["shorts"]["title"] = custom_title
+            db.save_checkpoint(conn, jid, "content", cp)
+        st = {"state": "failed", "post_url": f"https://jalcheck.com/p-{jid}/",
+              "started_at": int(started_at), "queued_at": queued_at, "at": int(started_at) + 5,
+              "error": "일시 오류"}
+        if retries:
+            st["retries"] = retries
+        if not_before:
+            st["not_before"] = not_before
+        if reconciled:
+            st["reconciled"] = True
+        if not_sent:
+            st["not_sent"] = True
+        db.save_checkpoint(conn, jid, "youtube", st)
+        return jid
+
+    # 경계: 3일 초과·reconciled 있음·not_sent 30분 미만은 건드리지 않음(API 미호출)
+    j_ns_young = make_failed(t30 - 20 * 60, not_sent=True)
+    j_old = make_failed(t0 - 3 * 86400 - 1)
+    j_done_rec = make_failed(t0, reconciled=True)
+    assert orch.reconcile_youtube_uploads(now=t30) == []
+    assert svc.youtube.recent_calls == 0
+
+    # 1) not_sent=True, retries==0: 목록 조회 없이 30분 뒤 queued로 1회 복귀(not_sent·started_at·error 제거)
+    j_ns = make_failed(t0, queued_at=30, not_before="2026-12-27", not_sent=True)
+    svc.telegram.texts.clear()
+    assert orch.reconcile_youtube_uploads(now=t30) == [j_ns]
+    assert svc.youtube.recent_calls == 0
+    yt_req = db.get_job(conn, j_ns)["checkpoint"]["youtube"]
+    assert yt_req == {
+        "state": "queued", "at": 30, "queued_at": 30,
+        "post_url": f"https://jalcheck.com/p-{j_ns}/",
+        "not_before": "2026-12-27", "retries": 1,
+    }
+    assert "not_sent" not in yt_req and "started_at" not in yt_req and "error" not in yt_req
+    assert svc.telegram.texts == []
+    assert db.get_job(conn, j_ns_young)["checkpoint"]["youtube"]["state"] == "failed"  # 아직 20분이라 미복귀
+    # 이후 시나리오에 섞이지 않도록 j_ns_young은 reconciled 표시
+    db.save_checkpoint(conn, j_ns_young, "youtube", {**db.get_job(conn, j_ns_young)["checkpoint"]["youtube"], "reconciled": True})
+
+    # 2) not_sent=True, retries>=1: 목록 조회 없이 reconciled=True로 끝내고 알림 1회
+    j_ns_giveup = make_failed(t0, queued_at=40, retries=1, not_sent=True)
+    svc.telegram.texts.clear()
+    assert orch.reconcile_youtube_uploads(now=t30) == [j_ns_giveup]
+    assert svc.youtube.recent_calls == 0
+    yt_g = db.get_job(conn, j_ns_giveup)["checkpoint"]["youtube"]
+    assert yt_g["state"] == "failed" and yt_g["reconciled"] is True
+    assert len(svc.telegram.texts) == 1 and "건너뛰고 다음 쇼츠로" in svc.telegram.texts[0]
+
+    # 3) 불확실 실패(not_sent 없음): 1대1 일치 시 done + at=실제 게시 시각(정수) + 알림 1회
+    j_uploaded = make_failed(t0, queued_at=10, custom_title="  <연금저축>   한도  ")
+    pub_ts = int(t0) - 30
+    svc.youtube = FakeYouTube(recent=[
+        {"id": "VID_UP", "title": "〈연금저축〉 한도", "publishedAt": iso(pub_ts), "privacyStatus": "public"},
+    ])
+    svc.telegram.texts.clear()
+    assert orch.reconcile_youtube_uploads(now=t30) == [j_uploaded]
+    yt_up = db.get_job(conn, j_uploaded)["checkpoint"]["youtube"]
+    assert yt_up["state"] == "done" and yt_up["video_id"] == "VID_UP"
+    assert yt_up["url"] == "https://youtube.com/shorts/VID_UP"
+    assert yt_up["started_at"] == int(t0) and yt_up["at"] == pub_ts  # 지금 시각(t30)이 아닌 실제 게시 시각
+    assert len(svc.telegram.texts) == 1 and "VID_UP" in svc.telegram.texts[0]
+
+    # 나중에 올라간 done 영상이 있으면, 예전 실패를 뒤늦게 done으로 맞춰도 _youtube_public_ok는 최신 영상을 확인
+    svc.telegram.requests.clear()
+    j_newer_done = _publish(env)
+    db.save_checkpoint(conn, j_newer_done, "youtube", {
+        "state": "done", "started_at": int(t0) + 14400, "at": int(t0) + 14410,
+        "video_id": "VID_NEWER", "url": "https://youtube.com/shorts/VID_NEWER",
+    })
+    svc.youtube = FakeYouTube(privacy={"VID_UP": "private", "VID_NEWER": "public"})
+    assert orch._youtube_public_ok(db.youtube_states(conn)) is True
+    assert svc.youtube.privacy_calls == ["VID_NEWER"]
+
+    # 4) 불확실 실패: 영상이 2개 맞거나, 실패 작업 2개가 같은 1개 영상에 맞으면 done으로 맞추지 않음
+    j_amb_v = make_failed(t0, custom_title="중복 영상 제목")
+    svc.youtube = FakeYouTube(recent=[
+        {"id": "VID_A1", "title": "중복 영상 제목", "publishedAt": iso(t0 + 5), "privacyStatus": "public"},
+        {"id": "VID_A2", "title": "중복 영상 제목", "publishedAt": iso(t0 + 10), "privacyStatus": "public"},
+    ])
+    orch._yt_reconcile_retry_at = 0.0
+    assert orch.reconcile_youtube_uploads(now=t0 + 60) == []
+    assert db.get_job(conn, j_amb_v)["checkpoint"]["youtube"]["state"] == "failed"
+
+    j_amb_j1 = make_failed(t0, custom_title="같은 제목 실패")
+    j_amb_j2 = make_failed(t0 + 10, custom_title="같은 제목 실패")
+    svc.youtube = FakeYouTube(recent=[
+        {"id": "VID_ONE", "title": "같은 제목 실패", "publishedAt": iso(t0 + 20), "privacyStatus": "public"},
+    ])
+    orch._yt_reconcile_retry_at = 0.0
+    assert orch.reconcile_youtube_uploads(now=t0 + 120) == []
+    assert db.get_job(conn, j_amb_j1)["checkpoint"]["youtube"]["state"] == "failed"
+    assert db.get_job(conn, j_amb_j2)["checkpoint"]["youtube"]["state"] == "failed"
+
+    # 5) 불확실 실패: 2시간 전까지는 최소 10분 간격으로 재확인, 2시간 경과 후 reconciled=True + 알림 1회(절대 재시도 안 함)
+    svc.youtube = FakeYouTube(recent=[])
+    orch._yt_reconcile_retry_at = 0.0
+    svc.telegram.texts.clear()
+    assert orch.reconcile_youtube_uploads(now=t0 + 60) == []
+    assert svc.youtube.recent_calls == 1
+    assert orch.reconcile_youtube_uploads(now=t0 + 60 + 9 * 60) == []   # 10분 전엔 미조회
+    assert svc.youtube.recent_calls == 1
+    assert orch.reconcile_youtube_uploads(now=t0 + 60 + 10 * 60) == []  # 10분 뒤 재조회
+    assert svc.youtube.recent_calls == 2
+    assert svc.telegram.texts == []
+
+    # 조회 오류·형식 이상: 아무것도 바꾸지 않고 10분 뒤 다시
+    for bad_recent in (
+        YouTubeError("일시 오류"),
+        [{"id": "X", "title": "제목", "publishedAt": "not-a-date"}],
+        ["not-a-dict"],
+    ):
+        orch._yt_reconcile_retry_at = 0.0
+        svc.youtube = FakeYouTube(recent=bad_recent)
+        assert orch.reconcile_youtube_uploads(now=t0 + 3 * 3600) == []
+        assert "reconciled" not in db.get_job(conn, j_amb_v)["checkpoint"]["youtube"]
+        assert orch.reconcile_youtube_uploads(now=t0 + 3 * 3600 + 9 * 60) == []
+        assert svc.youtube.recent_calls == 1
+
+    # 2시간 지난 뒤 정상 조회에서 못 찾으면 reconciled=True로 끝내고 알림 1회(queued로 절대 안 돌림)
+    orch._yt_reconcile_retry_at = 0.0
+    svc.youtube = FakeYouTube(recent=[])
+    svc.telegram.texts.clear()
+    reconciled_ids = orch.reconcile_youtube_uploads(now=t0 + 2 * 3600 + 20)
+    assert set(reconciled_ids) == {j_amb_v, j_amb_j1, j_amb_j2}
+    for jid in reconciled_ids:
+        yt = db.get_job(conn, jid)["checkpoint"]["youtube"]
+        assert yt["state"] == "failed" and yt["reconciled"] is True
+    assert len(svc.telegram.texts) == 3
+    assert all("올라갔는지 확실하지 않아 중복을 막기 위해 다시 올리지 않고 다음 쇼츠로 넘어갑니다" in t
+               for t in svc.telegram.texts)
+
+    # 경계 미대상은 그대로
+    assert db.get_job(conn, j_old)["checkpoint"]["youtube"]["state"] == "failed"
+    assert db.get_job(conn, j_done_rec)["checkpoint"]["youtube"]["reconciled"] is True
+
+
+def test_reconcile_youtube_does_not_notify_when_cas_fails(env, monkeypatch):
+    """조건부 저장(save_youtube_if)이 실패(경합)하면 알림을 보내지 않는다."""
+    from datetime import datetime, timezone
+
+    orch, svc, conn, _ = env
+    iso = lambda ts: datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    t0 = datetime(2026, 12, 26, 10, 0, tzinfo=timezone.utc).timestamp()
+    t30 = t0 + 30 * 60
+    svc.youtube = FakeYouTube(recent=[
+        {"id": "VID_RACE", "title": good_data()["shorts"]["title"], "publishedAt": iso(t0 + 5), "privacyStatus": "public"},
+    ])
+    jid = _publish(env)
+    db.save_checkpoint(conn, jid, "youtube", {
+        "state": "failed", "post_url": "https://jalcheck.com/p/",
+        "started_at": int(t0), "queued_at": 10, "at": int(t0) + 5,
+    })
+    svc.telegram.texts.clear()
+    monkeypatch.setattr(db, "save_youtube_if", lambda *a, **k: False)
+    assert orch.reconcile_youtube_uploads(now=t30) == []
+    assert svc.telegram.texts == []
+
+
+def test_youtube_retry_preserves_queue_order_and_succeeds_end_to_end(env, monkeypatch):
+    """미전송 실패(YouTubeNotSentError) -> 30분 뒤 목록 조회 없이 원래 순서(at)로 복귀 -> 뒤 작업보다 먼저 선택 -> 재시도 성공."""
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    from src import orchestrator as orch_mod
+    from src.clip_upload import daily_slots
+    from src.youtube_upload import YouTubeNotSentError
+
+    kst = ZoneInfo("Asia/Seoul")
+    day = datetime(2026, 12, 26).date()
+    first_slot = daily_slots(day, 2, 4 * 3600, kst, salt="youtube")[0].timestamp()
+    now_box = {"t": first_slot}
+    monkeypatch.setattr(orch_mod.time, "time", lambda: now_box["t"])
+
+    orch, svc, conn, _ = env
+    svc.youtube = FakeYouTube(fail=YouTubeNotSentError("업로드 시작 연결 오류"))
+
+    # j1(at=100)이 j2(at=200)보다 먼저 대기열에 들어옴
+    j1 = _publish(env)
+    svc.telegram.requests.clear()
+    j2 = _publish(env)
+    db.save_checkpoint(conn, j1, "youtube", {**db.get_job(conn, j1)["checkpoint"]["youtube"], "at": 100})
+    db.save_checkpoint(conn, j2, "youtube", {**db.get_job(conn, j2)["checkpoint"]["youtube"], "at": 200})
+    svc.telegram.texts.clear()
+    svc.telegram.videos.clear()
+
+    # 1) j1 선택 -> 1차 업로드 실패(not_sent=True)
+    assert orch.next_youtube_job(now_box["t"]) == j1
+    assert orch.finish_upload(j1) is None
+    assert len(svc.youtube.calls) == 1
+    assert len(svc.telegram.texts) == 1 and "30분쯤 뒤 한 번 더 올립니다" in svc.telegram.texts[0]
+    assert svc.telegram.videos == []
+    yt1 = db.get_job(conn, j1)["checkpoint"]["youtube"]
+    assert yt1["state"] == "failed" and yt1["not_sent"] is True and yt1["queued_at"] == 100
+
+    # 2) 20분 뒤에는 아직 복귀 안 함
+    now_box["t"] = first_slot + 20 * 60
+    assert orch.reconcile_youtube_uploads(now_box["t"]) == []
+    assert svc.youtube.recent_calls == 0
+
+    # 3) 30분 뒤 목록 조회 없이 queued(at=100, retries=1) 복귀
+    now_box["t"] = first_slot + 30 * 60
+    svc.youtube.fail = None
+    assert orch.reconcile_youtube_uploads(now_box["t"]) == [j1]
+    assert svc.youtube.recent_calls == 0
+    yt_req = db.get_job(conn, j1)["checkpoint"]["youtube"]
+    assert yt_req["at"] == 100 and yt_req["retries"] == 1 and "not_sent" not in yt_req
+
+    # 4) j2(at=200)보다 j1(at=100)이 먼저 선택되어 재시도 성공
+    assert orch.next_youtube_job(now_box["t"]) == j1
+    svc.telegram.texts.clear()
+    assert orch.finish_upload(j1) == "https://youtube.com/shorts/VID123"
+    assert db.get_job(conn, j1)["checkpoint"]["youtube"]["state"] == "done"
+    assert db.get_job(conn, j2)["checkpoint"]["youtube"]["state"] == "queued"
+    assert len(svc.youtube.calls) == 2
+    assert any("VID123" in t for t in svc.telegram.texts)
+
+
+def test_run_forever_reconciles_recovered_youtube_upload_without_reupload(env, monkeypatch):
+    """업로드 도중 재시작으로 failed(불확실)가 된 작업은 절대 다시 올리지 않고, 실제로 올라갔으면 done으로 맞춘다."""
+    from datetime import datetime, timezone
+    from zoneinfo import ZoneInfo
+    import threading
+    import time as time_mod
+    from src import orchestrator
+
+    orch, svc, conn, _ = env
+    stuck_id = _publish(env)
+    kst = ZoneInfo("Asia/Seoul")
+    now_due = datetime(2026, 12, 26, 21, 30, tzinfo=kst).timestamp()
+    started = int(now_due) - 3600
+    pub_ts = started + 15
+    pub_iso = datetime.fromtimestamp(pub_ts, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    db.save_checkpoint(conn, stuck_id, "youtube", {
+        "state": "uploading",
+        "started_at": started,
+        "queued_at": 10,
+        "post_url": "https://jalcheck.com/post-1/",
+        "at": started,
+    })
+    svc.telegram.texts.clear()
+    svc.youtube = FakeYouTube(recent=[{
+        "id": "VID_RECOVERED", "title": good_data()["shorts"]["title"],
+        "publishedAt": pub_iso, "privacyStatus": "public",
+    }])
+    monkeypatch.setattr(orchestrator.time, "time", lambda: now_due)
+
+    stop = threading.Event()
+    svc.telegram.poll_decisions = lambda offset, wait_seconds=25: (stop.wait(0.05), ([], offset))[1]
+    worker = threading.Thread(target=orchestrator.run_forever, args=(svc, stop))
+    worker.start()
+    try:
+        deadline = time_mod.monotonic() + 5.0
+        while time_mod.monotonic() < deadline:
+            if db.get_job(conn, stuck_id)["checkpoint"]["youtube"]["state"] == "done":
+                break
+            time_mod.sleep(0.02)
+    finally:
+        stop.set()
+        worker.join(timeout=5)
+    assert not worker.is_alive()
+    yt = db.get_job(conn, stuck_id)["checkpoint"]["youtube"]
+    assert yt["state"] == "done" and yt["video_id"] == "VID_RECOVERED" and yt["at"] == pub_ts
+    assert svc.youtube.calls == [] and svc.youtube.recent_calls >= 1   # 절대 다시 올리지 않음
+
+
+def test_reconcile_uncertain_deadline_counts_from_failure_record(env):
+    """업로드 도중 오래 꺼졌다 켜지면, 실패로 기록한 시각부터 2시간은 확인한 뒤에 포기한다."""
+    orch, svc, conn, _ = env
+    svc.youtube = FakeYouTube(recent=[])
+    jid = _publish(env)
+    t0 = 1_800_000_000
+    recovered = t0 + 5 * 3600
+    db.save_checkpoint(conn, jid, "youtube", {"state": "failed", "started_at": t0, "queued_at": t0, "at": recovered})
+    assert orch.reconcile_youtube_uploads(now=recovered + 60) == []
+    assert "reconciled" not in db.get_job(conn, jid)["checkpoint"]["youtube"]
+    assert orch.reconcile_youtube_uploads(now=recovered + 2 * 3600 + 60) == [jid]
+    yt = db.get_job(conn, jid)["checkpoint"]["youtube"]
+    assert yt["state"] == "failed" and yt["reconciled"] is True

@@ -40,7 +40,7 @@ from src.telegram_notifier import CreditAction, Decision, NextAction, RefreshCom
 from src.wp_client import WPError
 from src.clip_upload import (ClipConnectError, ClipLoginRequired,
                              pick_next as pick_next_upload, pick_queued as pick_queued_upload)
-from src.youtube_upload import shorts_url
+from src.youtube_upload import YouTubeNotSentError, shorts_url
 from src.youtube_kit import MAX_REPORTED_NUMBERS, build_upload_kit, numbers_missing_from_post
 
 log = logging.getLogger(__name__)
@@ -70,11 +70,17 @@ YOUTUBE_LATEST = (21, 35)                  # 가장 늦은 차례(21시 30분)�
 YOUTUBE_DONE_SAVE_RETRIES = 3              # 업로드 완료 뒤 장부 저장 재시도 횟수
 YOUTUBE_DONE_SAVE_RETRY_SECONDS = 1.0      # 완료 장부 저장 재시도 간격
 YOUTUBE_DB_RETRY_SECONDS = 10              # 유튜브 업로드 스레드 DB 연결 실패 시 재시도 간격
+YOUTUBE_RECONCILE_MIN_AGE = 30 * 60        # 미전송 실패(not_sent) 뒤 재시도까지 최소 대기(30분)
+YOUTUBE_RECONCILE_UNCERTAIN_MAX = 2 * 60 * 60  # 불확실 실패 확인 마감(2시간 뒤 포기)
+YOUTUBE_RECONCILE_MAX_AGE = 3 * 24 * 60 * 60   # 실패 뒤 자동 확인·정리 최대 기간(3일)
+YOUTUBE_RECONCILE_LIMIT = 50               # 최근 영상 조회 개수
+YOUTUBE_RECONCILE_INTERVAL = 10 * 60       # 최근 영상 재확인·조회 오류 뒤 최소 간격(10분)
+YOUTUBE_CLOCK_SKEW_SECONDS = 60            # 서버·유튜브 시계 차이 여유
+CHECK_FAIL_RETRY_SECONDS = 30 * 60         # 글을 못 읽을 때 해당 작업만 건너뛰고 다시 볼 간격(30분)
+CHECK_FAIL_GIVE_UP_SECONDS = 24 * 60 * 60  # 글을 계속 못 읽어 숫자 대조를 포기할 때까지(24시간)
 CLIP_CHECK_SECONDS = 60                    # 네이버 클립 올릴 차례 확인 주기
 CLIP_CONNECT_RETRY_SECONDS = 30 * 60       # 에이서 연결 실패 시 다시 시도할 때까지 대기
 KST = ZoneInfo("Asia/Seoul")
-CHECK_CLIP = "클립 크리에이터스 > 콘텐츠에서 초안·클립이 이미 생겼는지 먼저 확인하고, 없을 때만 직접 올려 주세요."
-CHECK_STUDIO = "유튜브 스튜디오에서 이미 올라갔는지 먼저 확인하고, 없을 때만 직접 올려 주세요."
 
 
 class Orchestrator:
@@ -95,6 +101,7 @@ class Orchestrator:
         self._next_hold_check = 0.0               # 제도 변경 확인 질문 다시 알림을 볼 시각
         self.credit = credit_gate.CreditGate(services.settings.data_dir, getattr(services.settings, "credit_gate", True))   # 무료 크레딧 바닥이면 새 글 안 씀
         self._credit_blocked = False              # 바닥으로 멈춘 것을 로그에 한 번만 남김
+        self._yt_reconcile_retry_at = 0.0         # 유튜브 실패 확인 조회 오류 뒤 최소 10분 간격
 
     # ---------- 작업 처리 ----------
     def _advance(self, job_id: int, status: str) -> None:
@@ -694,7 +701,7 @@ class Orchestrator:
         return ", ".join(missing[:MAX_REPORTED_NUMBERS]) + (f" 외 {more}개" if more > 0 else "")
 
     def _upload_plan(self, job: dict[str, Any], mismatch: str | None) -> tuple[str, str]:
-        """유튜브를 어떻게 할지: ("done", 쇼츠 주소) / ("upload", "") / ("manual", 직접 올릴 때 붙일 안내)."""
+        """유튜브를 어떻게 할지: ("done", 쇼츠 주소) / ("upload", "") / ("queued", "") / ("skip", 안내) / ("manual", "")."""
         if self.svc.youtube is None:
             return "manual", ""
         state = (job.get("checkpoint") or {}).get("youtube") or {}
@@ -703,21 +710,21 @@ class Orchestrator:
         if state.get("state") == "queued":   # 이미 올릴 차례를 기다리는 중(안내를 다시 보내는 경우)
             return "queued", ""
         if state.get("state") in ("uploading", "failed"):
-            return "manual", f"지난번 유튜브 자동 업로드가 끝나지 않았습니다. {CHECK_STUDIO}"
+            if state.get("reconciled"):
+                return "skip", "지난번 유튜브 자동 업로드가 끝나지 않아 이 쇼츠는 건너뛰었습니다."
+            return "skip", "지난번 유튜브 자동 업로드가 끝나지 않았습니다. 올라갔는지 자동으로 확인해 정리합니다."
         if state.get("state") == "skipped":
-            return "manual", "이 쇼츠는 유튜브에 자동으로 올리지 않았습니다. 확인 뒤 직접 올려 주세요."
-        if mismatch is None:   # 글과 숫자 대조를 못 했으면 틀린 영상일 수 있어 올리지 않음
-            return "manual", "글과 영상의 숫자를 대조하지 못해 유튜브에 자동으로 올리지 않았습니다. 영상을 확인하고 직접 올려 주세요."
+            return "skip", "이 쇼츠는 유튜브에 자동으로 올리지 않고 건너뛰었습니다."
         if mismatch:
-            return "manual", "숫자 확인이 필요해 유튜브에 자동으로 올리지 않았습니다. 확인 뒤 직접 올려 주세요."
+            return "skip", f"유튜브는 숫자가 달라 자동으로 건너뛰었습니다({mismatch})"
         return "upload", ""
 
     def send_upload_kit(self, job_id: int, post_url: str) -> bool:
         """쇼츠가 있는 작업이면 업로드 안내를 보낸다. 끝까지 보냈으면 True(마지막 메시지에 다음 글 버튼 포함),
         쇼츠가 없거나 실패하면 False. 실패해도 발행 결과에는 영향이 없다(알림만 남김).
-        - 유튜브 자동 업로드가 켜져 있고 숫자 대조를 통과하면: 올릴 차례('queued')만 기록하고(실제 업로드는
-          별도 스레드가 하루 횟수·간격·시각에 맞춰 처리) 네이버 클립용 영상·설명만 보낸다. 결과 링크는 업로드가 끝나면 따로 온다.
-        - 아니면: 유튜브 제목·설명·클립 설명을 따로 보내 휴대폰에서 하나씩 길게 눌러 복사하게 한다."""
+        - 유튜브 자동 업로드가 켜져 있으면: 숫자가 실제로 다를 때만 건너뛰고, 통과하거나 글을 못 읽었으면
+          올릴 차례('queued')로 기록한다(올리기 직전에 다시 대조). 유튜브 제목·설명은 보내지 않는다.
+        - 자동 업로드가 꺼져 있으면(youtube None): 유튜브 제목·설명·클립 설명을 따로 보내 직접 올리게 한다."""
         tg = self.svc.telegram
         try:
             job = db.get_job(self.conn, job_id) or {}
@@ -726,10 +733,10 @@ class Orchestrator:
                 return False
             content = MasterContent.model_validate(job["checkpoint"]["content"]["content"])
             kit = build_upload_kit(content, post_url)
-            # 승인 전에 글을 직접 고쳤으면 영상은 옛 내용 그대로라, 영상보다 먼저 확인 요청을 보낸다
+            # 승인 전에 글을 직접 고쳤으면 영상은 옛 내용 그대로라, 수동 업로드일 때만 먼저 확인 요청을 보낸다
             auto = self.svc.youtube is not None or getattr(self.svc, "clip", None) is not None
             mismatch = self.shorts_number_check(content, job.get("post_id"), strict=auto)
-            if mismatch:
+            if mismatch and self.svc.youtube is None:
                 try:   # 확인 요청을 못 보내도 아래 영상·제목·설명은 보낸다
                     tg.send_text(f"[작업 {job_id}] 올리기 전 확인 필요\n"
                                  f"쇼츠 영상·설명의 숫자 중 지금 글에 없는 것이 있습니다: {mismatch}\n"
@@ -746,10 +753,10 @@ class Orchestrator:
                         fresh = db.get_job(self.conn, job_id) or {}
                         plan, note = self._upload_plan(fresh, mismatch)
                         if plan == "upload":
-                            plan, note = "manual", "유튜브 자동 업로드를 시작하지 못했습니다. 아래 제목·설명으로 직접 올려 주세요."
-                except Exception as exc:  # noqa: BLE001 - 기록 없이 올리면 중복될 수 있어 직접 올리기로
+                            plan, note = "skip", "유튜브 자동 업로드 대기열에 넣지 못해 이 쇼츠는 건너뛰었습니다."
+                except Exception as exc:  # noqa: BLE001 - 기록 없이 올리면 중복될 수 있어 건너뜀
                     log.warning("작업 %s번 유튜브 업로드 기록 실패: %s", job_id, exc)
-                    plan, note = "manual", "유튜브 자동 업로드를 시작하지 못했습니다. 아래 제목·설명으로 직접 올려 주세요."
+                    plan, note = "skip", "유튜브 자동 업로드 대기열에 넣지 못해 이 쇼츠는 건너뛰었습니다."
             clip_note = self._queue_clip(job_id, job, mismatch, post_url)
             if plan == "done":
                 tg.send_text(f"[작업 {job_id}] 유튜브 쇼츠는 이미 올렸습니다: {note}")
@@ -760,6 +767,10 @@ class Orchestrator:
                               + yt_wait
                               + "\n아래 메시지를 길게 눌러 복사해 클립 설명에 붙여 넣으세요."
                               + (f"\n{clip_note}" if clip_note else ""))
+            elif plan == "skip":
+                clip_line = (f"\n{clip_note}" if clip_note
+                             else "\n아래 메시지를 길게 눌러 복사해 클립 설명에 붙여 넣으세요.")
+                tg.send_video(Path(video), f"[작업 {job_id}] 쇼츠 업로드 안내\n{note}{clip_line}")
             else:
                 tg.send_video(Path(video), (f"{note}\n" if note else "")
                               + f"[작업 {job_id}] 유튜브 쇼츠·네이버 클립 업로드용 영상\n"
@@ -867,12 +878,13 @@ class Orchestrator:
                     )
                     return False
 
-        done = [(float(st.get("at") or st.get("started_at") or 0), jid, st)
+        done = [(float(st["started_at"]) if st.get("started_at") not in (None, "") else float(st.get("at") or 0),
+                 float(st.get("at") or 0), jid, st)
                 for jid, st in states.items()
                 if isinstance(st, dict) and st.get("state") == "done" and st.get("video_id")]
         if not done:
             return True
-        _, last_id, last_state = max(done)
+        _, _, last_id, last_state = max(done)
         video_id = last_state["video_id"]
         try:
             status = self.svc.youtube.privacy_status(video_id)
@@ -906,30 +918,27 @@ class Orchestrator:
             return None
         return job_id
 
-    def _send_youtube_manual(self, job_id: int, message: str, kit: Any = None, video: Path | None = None) -> None:
-        """유튜브 실패·건너뜀 시 직접 올리기 안내(영상 파일 + 안내문 + 제목·설명). 전송 실패는 장부·스레드에 영향 없음."""
-        tg = self.svc.telegram
+    @staticmethod
+    def _norm_title(title: str) -> str:
+        return " ".join(title.replace("<", "〈").replace(">", "〉").split())
+
+    def _send_youtube_notice(self, job_id: int, message: str) -> None:
+        """유튜브 실패·건너뜀·확인 결과 짧은 글 안내 한 번. 전송 실패는 장부·스레드에 영향 없음."""
         with _BOTTOM_LOCK:
-            if video and video.exists():
-                try:
-                    tg.send_video(video, f"[작업 {job_id}] 유튜브 직접 업로드용 영상")
-                except Exception:  # noqa: BLE001 - 영상 재전송이 실패해도 글 안내·제목·설명은 보낸다
-                    log.exception("작업 %s번 유튜브 안내 영상 전송 실패", job_id)
             try:
-                tail = "\n아래 ① 유튜브 제목 ② 유튜브 설명을 복사해 쓰세요." if kit else ""
-                tg.send_text(f"[작업 {job_id}] {message}{tail}")
-                if kit:
-                    tg.send_text(kit.title)
-                    tg.send_text(kit.description)
+                self.svc.telegram.send_text(f"[작업 {job_id}] {message}")
             except Exception:  # noqa: BLE001
-                log.exception("작업 %s번 유튜브 직접 올리기 안내 전송 실패", job_id)
+                log.exception("작업 %s번 유튜브 안내 전송 실패", job_id)
 
     def finish_upload(self, job_id: int) -> str | None:
         """올릴 차례('queued')인 작업의 쇼츠를 유튜브에 올리고 결과를 알린다. 올렸으면 쇼츠 주소.
         - 올리기 직전 글과 숫자를 다시 대조한다(기다리는 사이 글을 고쳤을 수 있음).
-        - 올리기 직전 'uploading'과 started_at을 남겨, 도중에 멈춘 작업은 다시 올리지 않고 사람에게 확인을 맡긴다(중복 방지).
-        - 장부 기록이 실패하면 예외를 그대로 올린다(작업은 'queued'로 남고 업로드 스레드가 다음 확인 때 다시 판단).
-          이때 '직접 올려 달라'고 하지 않는다: 직접 올린 뒤 자동 재시도가 또 올리면 중복이 된다."""
+        - 글을 못 읽으면(None) queued로 둔 채 check_failed_at·check_retry_after(+30분)를 남기고,
+          24시간 넘게 계속 실패할 때만 skipped.
+        - 대조를 통과하면 check_failed_at·check_retry_after를 조건부 저장으로 먼저 지운 뒤 순서를 다시 확인한다.
+        - 올리기 직전 'uploading'과 started_at·queued_at을 남긴다. PUT 시작 전 실패(YouTubeNotSentError)만
+          not_sent=True로 남겨 30분 뒤 1회 재시도하고, 그 밖의 실패는 확인만 한다(중복 업로드 방지).
+        - 장부 기록이 실패하면 예외를 그대로 올린다(작업은 'queued'로 남고 업로드 스레드가 다음 확인 때 다시 판단)."""
         job = db.get_job(self.conn, job_id) or {}
         cp = job.get("checkpoint") or {}
         state = cp.get("youtube") or {}
@@ -943,39 +952,77 @@ class Orchestrator:
             kit = build_upload_kit(content, post_url)
             if not video or not video.exists():
                 raise FileNotFoundError(video.name if video else "video")
-        except Exception as exc:  # noqa: BLE001 - 다시 해도 안 되는 문제: 자동은 포기하고 직접 올리기로
+        except Exception as exc:  # noqa: BLE001 - 다시 해도 안 되는 문제: 자동 건너뜀
             log.exception("작업 %s번 유튜브 업로드 준비 실패", job_id)
-            self._skip_upload(job_id, state, f"유튜브 자동 업로드를 시작하지 못했습니다({exc.__class__.__name__}). "
-                                             "영상을 확인하고 유튜브에 직접 올려 주세요.",
-                              video=video if video and video.exists() else None)
+            self._skip_upload(job_id, state,
+                              f"유튜브 자동 업로드를 준비하지 못했습니다({exc.__class__.__name__}). "
+                              "이 쇼츠는 건너뛰고 다음 쇼츠로 넘어갑니다.")
             return None
         mismatch = self.shorts_number_check(content, job.get("post_id"), strict=True)
-        if mismatch is None or mismatch:
-            why = (f"글과 숫자가 다릅니다: {mismatch}" if mismatch else "글과 숫자를 대조하지 못했습니다")
-            self._skip_upload(job_id, state, f"올리기 직전 확인에서 {why}. 유튜브에 자동으로 올리지 않았습니다. "
-                                             "영상을 확인하고 직접 올려 주세요.", kit, video=video)
+        if mismatch is None:
+            now = time.time()
+            first_failed = state.get("check_failed_at")
+            if first_failed is None or now - float(first_failed) < CHECK_FAIL_GIVE_UP_SECONDS:
+                first_ts = int(now) if first_failed is None else first_failed
+                updated = {**state, "check_failed_at": first_ts,
+                           "check_retry_after": int(now) + CHECK_FAIL_RETRY_SECONDS}
+                if not db.save_youtube_if(self.conn, job_id, state, updated):
+                    log.info("작업 %s번 유튜브 상태가 바뀌어 대조 실패 시각을 기록하지 않음", job_id)
+                return None
+            self._skip_upload(job_id, state,
+                              "24시간 넘게 글을 읽지 못해 숫자를 확인하지 못했습니다. "
+                              "이 쇼츠는 건너뛰고 다음 쇼츠로 넘어갑니다.")
             return None
+        if mismatch:
+            self._skip_upload(job_id, state,
+                              f"올리기 직전 확인에서 글과 숫자가 다릅니다({mismatch}). "
+                              "이 쇼츠는 건너뛰고 다음 쇼츠로 넘어갑니다.",
+                              clear_check_failed=True)
+            return None
+        if "check_failed_at" in state or "check_retry_after" in state:
+            cleared = {k: v for k, v in state.items() if k not in ("check_failed_at", "check_retry_after")}
+            if not db.save_youtube_if(self.conn, job_id, state, cleared):
+                log.info("작업 %s번 유튜브 상태가 바뀌어 대조 실패 시각을 지우지 못함", job_id)
+                return None
+            state = cleared
         now = time.time()
         if pick_queued_upload(db.youtube_states(self.conn), now, KST) != job_id:
             log.info("작업 %s번 유튜브 업로드 직전 대기열 순서가 바뀌어 올리지 않음", job_id)
             return None
         started = int(now)
-        if not db.save_youtube_if(self.conn, job_id, state, {**state, "state": "uploading",
-                                                             "started_at": started, "at": started}):
+        queued_at = state.get("queued_at")
+        if queued_at is None:
+            queued_at = state.get("at") if state.get("at") is not None else started
+        uploading = {**state, "state": "uploading", "queued_at": queued_at, "started_at": started, "at": started}
+        if not db.save_youtube_if(self.conn, job_id, state, uploading):
             log.info("작업 %s번 유튜브 상태가 바뀌어 올리지 않음", job_id)
             return None
-        state = {**state, "started_at": started}
+        state = uploading
         try:
             video_id = self.svc.youtube.upload(video, kit.title, kit.description, kit.hashtags)
-        except Exception as exc:  # noqa: BLE001 - 실패하면 직접 올리기 안내로
-            log.warning("작업 %s번 유튜브 자동 업로드 실패: %s", job_id, exc)
+        except Exception as exc:  # noqa: BLE001 - 전송 전 실패만 1회 재시도, 전송 중 실패는 확인만
+            not_sent = isinstance(exc, YouTubeNotSentError)
+            log.warning("작업 %s번 유튜브 자동 업로드 실패(not_sent=%s): %s", job_id, not_sent, exc)
+            failed_state = {**state, "state": "failed", "error": str(exc)[:300], "at": int(time.time())}
+            if not_sent:
+                failed_state["not_sent"] = True
+            else:
+                failed_state.pop("not_sent", None)
             try:
-                db.save_checkpoint(self.conn, job_id, "youtube", {**state, "state": "failed",
-                                                                  "error": str(exc)[:300], "at": int(time.time())})
+                db.save_checkpoint(self.conn, job_id, "youtube", failed_state)
             except Exception:  # noqa: BLE001 - 'uploading'으로 남아도 다시 올리지 않으니 안전
                 log.exception("작업 %s번 유튜브 실패 기록 실패", job_id)
-            self._send_youtube_manual(job_id, f"유튜브 자동 업로드 실패({str(exc)[:120]}). {CHECK_STUDIO}",
-                                      kit, video=video)
+            retries = int(state.get("retries") or 0)
+            if not_sent and retries == 0:
+                msg = (f"유튜브 자동 업로드 실패({str(exc)[:120]}). "
+                       "유튜브에 올라가지 않은 상태라 30분쯤 뒤 한 번 더 올립니다. 직접 올리지 않으셔도 됩니다.")
+            elif not_sent:
+                msg = (f"유튜브 자동 업로드 재시도 실패({str(exc)[:120]}). "
+                       "이 쇼츠는 건너뛰고 다음 쇼츠로 넘어갑니다.")
+            else:
+                msg = (f"유튜브 자동 업로드 실패({str(exc)[:120]}). "
+                       "올라갔는지 자동으로 확인합니다. 중복을 막기 위해 다시 올리지는 않습니다.")
+            self._send_youtube_notice(job_id, msg)
             return None
         url = shorts_url(video_id)
         log.info("작업 %s번 유튜브 업로드: %s", job_id, url)
@@ -994,38 +1041,223 @@ class Orchestrator:
         return url
 
     def recover_youtube_uploads(self) -> list[int]:
-        """'uploading'으로 남은 작업(업로드 도중 실행기가 멈춤)을 실패로 바꾸고 확인을 요청한다.
-        유튜브 업로드는 이 스레드 하나만 하므로, 스레드가 시작할 때 남아 있는 'uploading'은 모두 멈춘 것이다."""
+        """'uploading'으로 남은 작업(업로드 도중 실행기가 멈춤)을 실패(불확실)로 바꾼다.
+        중복 방지를 위해 다시 올리지 않으며, started_at이 있으면 reconcile_youtube_uploads가 올라갔는지 확인한다."""
         fixed = []
-        message = (f"유튜브 자동 업로드 도중 실행기가 다시 시작됐습니다. {CHECK_STUDIO}\n"
-                   "영상·설명은 업로드 안내 메시지에 있습니다.")
         for job_id, state in db.youtube_states(self.conn).items():
             if not isinstance(state, dict) or state.get("state") != "uploading":
                 continue
+            has_started = state.get("started_at") not in (None, "")
+            if has_started:
+                message = ("유튜브 자동 업로드 도중 실행기가 다시 시작됐습니다. "
+                           "올라갔는지 자동으로 확인합니다. 중복을 막기 위해 다시 올리지는 않습니다.")
+            else:
+                message = ("유튜브 자동 업로드 도중 실행기가 다시 시작돼 중단했습니다. "
+                           "이 쇼츠는 건너뛰고 다음 쇼츠로 넘어갑니다.")
+            failed_state = {**state, "state": "failed", "error": message[:300], "at": int(time.time())}
+            failed_state.pop("not_sent", None)
             saved = False
             try:
-                db.save_checkpoint(self.conn, job_id, "youtube", {**state, "state": "failed",
-                                                                  "error": message[:300], "at": int(time.time())})
+                db.save_checkpoint(self.conn, job_id, "youtube", failed_state)
                 saved = True
             except Exception:  # noqa: BLE001 - 한 건 기록 실패가 나머지 정리를 막지 않게(다음 재시작 때 다시)
                 log.exception("작업 %s번 유튜브 중단 기록 실패", job_id)
-            if saved:
-                try:
-                    job = db.get_job(self.conn, job_id) or {}
-                    video_str = ((job.get("checkpoint") or {}).get("video") or {}).get("path") or job.get("video_path")
-                    if video_str and Path(video_str).exists():
-                        with _BOTTOM_LOCK:
-                            self.svc.telegram.send_video(Path(video_str), f"[작업 {job_id}] 유튜브 직접 업로드용 영상")
-                except Exception:  # noqa: BLE001 - 영상 재전송 실패가 중단 안내·장부에 영향 없게
-                    log.exception("작업 %s번 유튜브 중단 안내 영상 전송 실패", job_id)
             self._upload_notice(job_id, "유튜브", f"[작업 {job_id}] {message}")
             if saved:
                 fixed.append(job_id)
         return fixed
 
+    def reconcile_youtube_uploads(self, now: float | None = None) -> list[int]:
+        """실패한 유튜브 업로드(3일 이내, 미정리)를 정리한다.
+        - not_sent=True(본문 전송 전 실패): 목록 조회 없이 30분 뒤 retries==0이면 queued로 1회 복귀,
+          retries>=1이면 reconciled=True로 끝내고 알린다.
+        - not_sent 없음(전송 중 실패·재시작 중단): 절대 다시 올리지 않는다. 최근 영상 목록에서 제목·시각이
+          1대1로 정확히 맞을 때만 done(at=영상 게시 시각). 못 찾으면 2시간까지 최소 10분 간격으로 재확인하고,
+          2시간이 지나도 못 찾으면 reconciled=True로 끝내고 알린다."""
+        if self.svc.youtube is None:
+            return []
+        now_ts = time.time() if now is None else float(now)
+        states = db.youtube_states(self.conn)
+        not_sent_jobs: list[tuple[float, int, dict[str, Any]]] = []
+        uncertain_jobs: list[tuple[float, int, dict[str, Any]]] = []
+        for jid, st in states.items():
+            if not isinstance(st, dict) or st.get("state") != "failed":
+                continue
+            if "reconciled" in st:
+                continue
+            raw_started = st.get("started_at")
+            if raw_started in (None, ""):
+                continue
+            try:
+                started_at = float(raw_started)
+            except (TypeError, ValueError):
+                continue
+            age = now_ts - started_at
+            if age < 0 or age > YOUTUBE_RECONCILE_MAX_AGE:
+                continue
+            if st.get("not_sent"):
+                not_sent_jobs.append((started_at, jid, st))
+            else:
+                uncertain_jobs.append((started_at, jid, st))
+
+        changed: list[int] = []
+        not_sent_jobs.sort(key=lambda x: (x[0], x[1]))
+        for started_at, job_id, st in not_sent_jobs:
+            age = now_ts - started_at
+            retries = int(st.get("retries") or 0)
+            if retries == 0:
+                if age < YOUTUBE_RECONCILE_MIN_AGE:
+                    continue
+                job = db.get_job(self.conn, job_id) or {}
+                orig_at = st["queued_at"] if st.get("queued_at") is not None else st.get("at", int(now_ts))
+                requeued: dict[str, Any] = {
+                    "state": "queued",
+                    "at": orig_at,
+                    "retries": 1,
+                }
+                if st.get("queued_at") is not None:
+                    requeued["queued_at"] = st["queued_at"]
+                post_url = st.get("post_url") or job.get("post_url")
+                if post_url:
+                    requeued["post_url"] = post_url
+                if st.get("not_before") is not None:
+                    requeued["not_before"] = st["not_before"]
+                try:
+                    saved = db.save_youtube_if(self.conn, job_id, st, requeued)
+                except Exception:  # noqa: BLE001
+                    log.exception("작업 %s번 유튜브 대기열 복귀 저장 실패", job_id)
+                    saved = False
+                if saved:
+                    changed.append(job_id)
+                    log.info("작업 %s번 미전송 실패 — 대기열로 되돌려 1회 재시도(at=%s)", job_id, orig_at)
+            else:
+                try:
+                    saved = db.save_youtube_if(self.conn, job_id, st, {**st, "reconciled": True})
+                except Exception:  # noqa: BLE001
+                    log.exception("작업 %s번 유튜브 재시도 포기 저장 실패", job_id)
+                    saved = False
+                if saved:
+                    changed.append(job_id)
+                    log.info("작업 %s번 미전송 재시도 실패 — 포기(reconciled)", job_id)
+                    self._send_youtube_notice(
+                        job_id,
+                        "유튜브 자동 업로드 재시도에 실패해 이 쇼츠는 건너뛰고 다음 쇼츠로 넘어갑니다.",
+                    )
+
+        if not uncertain_jobs or now_ts < self._yt_reconcile_retry_at:
+            return changed
+
+        try:
+            videos = self.svc.youtube.recent_videos(limit=YOUTUBE_RECONCILE_LIMIT)
+        except Exception as exc:  # noqa: BLE001 - 조회 오류면 아무것도 바꾸지 않고 최소 10분 뒤 다시
+            log.warning("실패한 유튜브 업로드 확인용 최근 영상 조회 실패: %s", exc)
+            self._yt_reconcile_retry_at = now_ts + YOUTUBE_RECONCILE_INTERVAL
+            return changed
+        if not isinstance(videos, list):
+            log.warning("유튜브 최근 영상 응답 형식 오류: %r", type(videos).__name__)
+            self._yt_reconcile_retry_at = now_ts + YOUTUBE_RECONCILE_INTERVAL
+            return changed
+        parsed_videos: list[tuple[float, dict[str, Any]]] = []
+        for v in videos:
+            if not isinstance(v, dict):
+                log.warning("유튜브 최근 영상 항목 형식 오류: %r", v)
+                self._yt_reconcile_retry_at = now_ts + YOUTUBE_RECONCILE_INTERVAL
+                return changed
+            vid = v.get("id")
+            pub = self._published_timestamp(v)
+            title = v.get("title")
+            if not isinstance(vid, str) or not vid.strip() or pub is None or not isinstance(title, str):
+                log.warning("유튜브 최근 영상 필수 항목 누락/형식 오류: %r", v)
+                self._yt_reconcile_retry_at = now_ts + YOUTUBE_RECONCILE_INTERVAL
+                return changed
+            parsed_videos.append((pub, v))
+
+        done_video_ids: set[str] = {
+            st["video_id"] for st in states.values()
+            if isinstance(st, dict) and st.get("state") == "done"
+            and isinstance(st.get("video_id"), str) and st["video_id"]
+        }
+        uncertain_jobs.sort(key=lambda x: (x[0], x[1]))
+        active: list[tuple[float, int, dict[str, Any], str]] = []
+        for started_at, job_id, st in uncertain_jobs:
+            job = db.get_job(self.conn, job_id) or {}
+            cp = job.get("checkpoint") or {}
+            try:
+                content = MasterContent.model_validate(cp["content"]["content"])
+                post_url = st.get("post_url") or job.get("post_url") or ""
+                expected_title = self._norm_title(build_upload_kit(content, post_url).title)
+            except Exception as exc:  # noqa: BLE001
+                log.warning("작업 %s번 유튜브 업로드 제목 확인 실패: %s", job_id, exc)
+                expected_title = ""
+            active.append((started_at, job_id, st, expected_title))
+
+        # 각 실패 작업에 맞는 영상과, 각 영상에 맞는 실패 작업을 모두 구해 1대1로 정확히 맞을 때만 done
+        job_matches: dict[int, list[tuple[float, dict[str, Any]]]] = {}
+        video_to_jobs: dict[str, list[int]] = {}
+        for started_at, job_id, _, expected_title in active:
+            cutoff = started_at - YOUTUBE_CLOCK_SKEW_SECONDS
+            matches = [
+                (pub, v) for pub, v in parsed_videos
+                if expected_title and pub >= cutoff
+                and v["id"] not in done_video_ids
+                and self._norm_title(v["title"]) == expected_title
+            ]
+            job_matches[job_id] = matches
+            for _, v in matches:
+                video_to_jobs.setdefault(v["id"], []).append(job_id)
+
+        still_pending = False
+        for started_at, job_id, st, _ in active:
+            matches = job_matches[job_id]
+            if len(matches) == 1 and len(video_to_jobs[matches[0][1]["id"]]) == 1:
+                pub, vid_item = matches[0]
+                vid = vid_item["id"]
+                url = shorts_url(vid)
+                new_state = {
+                    "state": "done",
+                    "started_at": st["started_at"],
+                    "video_id": vid,
+                    "url": url,
+                    "at": int(pub),
+                }
+                try:
+                    saved = db.save_youtube_if(self.conn, job_id, st, new_state)
+                except Exception:  # noqa: BLE001
+                    log.exception("작업 %s번 유튜브 완료 확인 저장 실패", job_id)
+                    saved = False
+                if saved:
+                    done_video_ids.add(vid)
+                    changed.append(job_id)
+                    log.info("작업 %s번 유튜브 업로드 완료 확인: %s", job_id, url)
+                    self._send_youtube_notice(job_id, f"지난번 실패했던 유튜브 쇼츠가 실제로 올라간 것을 확인했습니다: {url}")
+                else:
+                    still_pending = True
+                continue
+            # 실패를 기록한 시각부터 잰다: 오래 꺼져 있다 다시 켜진 경우에도 2시간은 확인한다
+            if now_ts - float(st.get("at") or started_at) < YOUTUBE_RECONCILE_UNCERTAIN_MAX:
+                still_pending = True
+                continue
+            try:
+                saved = db.save_youtube_if(self.conn, job_id, st, {**st, "reconciled": True})
+            except Exception:  # noqa: BLE001
+                log.exception("작업 %s번 유튜브 불확실 실패 포기 저장 실패", job_id)
+                saved = False
+            if saved:
+                changed.append(job_id)
+                log.info("작업 %s번 유튜브 업로드 여부 미확인(2시간 경과) — 재시도 없이 포기", job_id)
+                self._send_youtube_notice(
+                    job_id,
+                    "올라갔는지 확실하지 않아 중복을 막기 위해 다시 올리지 않고 다음 쇼츠로 넘어갑니다.",
+                )
+            else:
+                still_pending = True
+
+        self._yt_reconcile_retry_at = now_ts + YOUTUBE_RECONCILE_INTERVAL if still_pending else 0.0
+        return changed
+
     # ---------- 네이버 클립 ----------
     def _queue_clip(self, job_id: int, job: dict[str, Any], mismatch: str | None, post_url: str) -> str:
-        """클립 자동 업로드가 켜져 있고 숫자 대조를 통과했으면 올릴 차례로 기록한다. 영상 설명에 붙일 한 줄을 돌려준다.
+        """클립 자동 업로드가 켜져 있고 숫자가 실제로 다르지 않으면 올릴 차례로 기록한다. 영상 설명에 붙일 한 줄을 돌려준다.
         이미 기록이 있으면(안내를 다시 보내는 경우) 새로 기록하지 않는다(중복 업로드 방지)."""
         if getattr(self.svc, "clip", None) is None:
             return ""
@@ -1034,15 +1266,15 @@ class Orchestrator:
             return {"queued": "네이버 클립은 정해진 간격에 맞춰 자동으로 올릴 차례를 기다리는 중입니다(직접 올리지 마세요).",
                     "drafted": "네이버 클립 초안은 이미 만들어 두었습니다. 클립 크리에이터스 > 콘텐츠에서 초안을 열어 [등록]만 눌러 주세요.",
                     "done": "네이버 클립에는 이미 자동으로 올렸습니다.",
-                    "skipped": "이 쇼츠는 네이버 클립에 자동으로 올리지 않았습니다. 직접 올려 주세요.",
-                    }.get(state, f"지난번 네이버 클립 자동 업로드가 끝나지 않았습니다. {CHECK_CLIP}")
-        if mismatch is None or mismatch:
-            return "숫자 확인이 필요해 네이버 클립에는 자동으로 올리지 않습니다. 확인 뒤 직접 올려 주세요."
+                    "skipped": "이 쇼츠는 네이버 클립에 자동으로 올리지 않고 건너뛰었습니다.",
+                    }.get(state, "지난번 네이버 클립 자동 업로드가 끝나지 않아 이 쇼츠는 건너뛰었습니다.")
+        if mismatch:
+            return f"네이버 클립은 숫자가 달라 자동으로 건너뛰었습니다({mismatch})"
         try:
             db.save_checkpoint(self.conn, job_id, "clip", {"state": "queued", "post_url": post_url, "at": int(time.time())})
-        except Exception as exc:  # noqa: BLE001 - 기록 없이 올리면 중복될 수 있어 직접 올리기로
+        except Exception as exc:  # noqa: BLE001 - 기록 없이 올리면 중복될 수 있어 건너뜀
             log.warning("작업 %s번 클립 업로드 기록 실패: %s", job_id, exc)
-            return "네이버 클립 자동 업로드를 시작하지 못했습니다. 직접 올려 주세요."
+            return "네이버 클립 자동 업로드 대기열에 넣지 못해 이 쇼츠는 건너뛰었습니다."
         log.info("작업 %s번 네이버 클립 올릴 차례로 기록", job_id)
         return ("네이버 클립은 정해진 간격에 맞춰 자동으로 초안을 만들어 알려 드립니다(지금 직접 올리지 마세요)."
                 if self.svc.clip.settings.mode != "full" else
@@ -1055,7 +1287,7 @@ class Orchestrator:
 
     def finish_clip(self, job_id: int) -> str | None:
         """올릴 차례('queued')인 작업의 쇼츠를 네이버 클립에 올리고 결과를 알린다. 결과 상태를 돌려준다.
-        - 올리기 직전 글과 숫자를 다시 대조한다.
+        - 올리기 직전 글과 숫자를 다시 대조한다. 글을 못 읽으면(None) queued로 둔 채 24시간 넘게 실패할 때만 skipped.
         - 시작 전에 'uploading'을 남긴다. 에이서 연결 실패(ClipConnectError, 네이버 화면을 열기 전)만
           'queued'로 되돌려 자동 재시도하고, 그 밖의 실패는 자동 재시도하지 않는다(초안이 생겼을 수 있어 중복 방지).
         - 장부 기록이 실패하면 예외를 그대로 올린다('queued'면 잠시 뒤 다시 판단, 'uploading'이면 재시작 때 정리)."""
@@ -1073,17 +1305,32 @@ class Orchestrator:
                 raise FileNotFoundError(video.name)
         except Exception as exc:  # noqa: BLE001
             log.exception("작업 %s번 클립 업로드 준비 실패", job_id)
-            return self._end_clip(job_id, state, "skipped", f"네이버 클립 자동 업로드를 시작하지 못했습니다"
-                                  f"({exc.__class__.__name__}). 직접 올려 주세요.")
+            return self._end_clip(job_id, state, "skipped",
+                                  f"네이버 클립 자동 업로드를 준비하지 못했습니다({exc.__class__.__name__}). "
+                                  "이 쇼츠는 건너뛰고 다음 쇼츠로 넘어갑니다.")
         mismatch = self.shorts_number_check(content, job.get("post_id"), strict=True)
-        if mismatch is None or mismatch:
-            why = (f"글과 숫자가 다릅니다: {mismatch}" if mismatch else "글과 숫자를 대조하지 못했습니다")
-            return self._end_clip(job_id, state, "skipped", f"올리기 직전 확인에서 {why}. 네이버 클립에 자동으로 올리지 "
-                                  "않았습니다. 영상을 확인하고 직접 올려 주세요.")
+        if mismatch is None:
+            now = time.time()
+            first_failed = state.get("check_failed_at")
+            if first_failed is None or now - float(first_failed) < CHECK_FAIL_GIVE_UP_SECONDS:
+                first_ts = int(now) if first_failed is None else first_failed
+                db.save_checkpoint(self.conn, job_id, "clip",
+                                   {**state, "check_failed_at": first_ts,
+                                    "check_retry_after": int(now) + CHECK_FAIL_RETRY_SECONDS})
+                return "queued"
+            return self._end_clip(job_id, state, "skipped",
+                                  "24시간 넘게 글을 읽지 못해 숫자를 확인하지 못했습니다. "
+                                  "이 쇼츠는 건너뛰고 다음 쇼츠로 넘어갑니다.")
+        if mismatch:
+            clean = {k: v for k, v in state.items() if k not in ("check_failed_at", "check_retry_after")}
+            return self._end_clip(job_id, clean, "skipped",
+                                  f"올리기 직전 확인에서 글과 숫자가 다릅니다({mismatch}). "
+                                  "이 쇼츠는 건너뛰고 다음 쇼츠로 넘어갑니다.")
         started = int(time.time())
         queued_at = state["at"] if state.get("at") is not None else started
-        db.save_checkpoint(self.conn, job_id, "clip", {**state, "state": "uploading", "started_at": started, "at": started})
-        state = {**state, "started_at": started}
+        clean = {k: v for k, v in state.items() if k not in ("check_failed_at", "check_retry_after")}
+        db.save_checkpoint(self.conn, job_id, "clip", {**clean, "state": "uploading", "started_at": started, "at": started})
+        state = {**clean, "started_at": started}
         shot = job_dir(self.svc.settings, job_id) / "clip_form.png"
         try:
             result = self.svc.clip.upload(video, kit.clip_text, shot)
@@ -1120,10 +1367,11 @@ class Orchestrator:
                                   "네이버 클립 자동 업로드를 멈췄습니다: 원격 화면에서 로그인 필요. 에이서 원격 화면에서 "
                                   "클립용 크롬(chrome-clip)으로 네이버에 다시 로그인해 주세요. 이 쇼츠는 직접 올려 주세요"
                                   "(영상·클립 설명은 업로드 안내 메시지에 있습니다).")
-        except Exception as exc:  # noqa: BLE001 - 연결 실패 외에는 다시 올리지 않고 사람에게
+        except Exception as exc:  # noqa: BLE001 - 연결 실패 외에는 다시 올리지 않고 건너뜀
             log.warning("작업 %s번 클립 자동 업로드 실패: %s", job_id, exc)
-            return self._end_clip(job_id, state, "failed", f"네이버 클립 자동 업로드 실패({str(exc)[:300]}). {CHECK_CLIP}\n"
-                                  "영상·클립 설명은 업로드 안내 메시지에 있습니다.")
+            return self._end_clip(job_id, state, "failed",
+                                  f"네이버 클립 자동 업로드 실패({str(exc)[:300]}). "
+                                  "중복을 막기 위해 다시 올리지 않고 이 쇼츠는 건너뛰고 다음 쇼츠로 넘어갑니다.")
         clean = {k: v for k, v in state.items() if k not in ("retry_after", "connect_noted")}
         new = {**clean, "state": result.state, "draft_url": result.draft_url, "at": int(time.time())}
         try:
@@ -1159,15 +1407,16 @@ class Orchestrator:
         self._upload_notice(job_id, "클립", text, screenshot)
 
     def recover_clip_uploads(self) -> list[int]:
-        """'uploading'으로 남은 작업(업로드 도중 실행기가 멈춤)을 실패로 바꾸고 확인을 요청한다.
+        """'uploading'으로 남은 작업(업로드 도중 실행기가 멈춤)을 실패로 바꾸고 알린다.
         클립 업로드는 이 스레드 하나만 하므로, 스레드가 시작할 때 남아 있는 'uploading'은 모두 멈춘 것이다."""
         fixed = []
         for job_id, state in db.clip_states(self.conn).items():
             if not isinstance(state, dict) or state.get("state") != "uploading":
                 continue
             try:
-                self._end_clip(job_id, state, "failed", "네이버 클립 자동 업로드 도중 실행기가 다시 시작됐습니다. "
-                               f"{CHECK_CLIP}\n영상·클립 설명은 업로드 안내 메시지에 있습니다.")
+                self._end_clip(job_id, state, "failed",
+                               "네이버 클립 자동 업로드 도중 실행기가 다시 시작됐습니다. "
+                               "중복을 막기 위해 다시 올리지 않고 이 쇼츠는 건너뛰고 다음 쇼츠로 넘어갑니다.")
             except Exception:  # noqa: BLE001 - 한 건 기록 실패가 나머지 정리를 막지 않게(다음 재시작 때 다시)
                 log.exception("작업 %s번 클립 중단 정리 실패", job_id)
                 continue
@@ -1189,15 +1438,16 @@ class Orchestrator:
         self._clip_notice(job_id, f"[작업 {job_id}] {message}")
         return end
 
-    def _skip_upload(self, job_id: int, state: dict[str, Any], message: str, kit: Any = None,
-                     video: Path | None = None) -> None:
-        """자동 업로드를 포기하고 직접 올리기 안내를 보낸다. 포기 기록('skipped')을 남긴 뒤에만 안내한다
-        (기록 없이 안내하면, 직접 올린 뒤 자동 재시도가 또 올릴 수 있음)."""
+    def _skip_upload(self, job_id: int, state: dict[str, Any], message: str,
+                     clear_check_failed: bool = False) -> None:
+        """자동 업로드를 건너뛰기로 기록한 뒤 짧게 알린다. 포기 기록('skipped')을 남긴 뒤에만 알린다."""
         if pick_queued_upload(db.youtube_states(self.conn), time.time(), KST) != job_id:
             log.info("작업 %s번 유튜브 건너뜀 직전 대기열 순서가 바뀌어 건너뛰지 않음", job_id)
             return
+        base = ({k: v for k, v in state.items() if k not in ("check_failed_at", "check_retry_after")}
+                if clear_check_failed else state)
         try:
-            saved = db.save_youtube_if(self.conn, job_id, state, {**state, "state": "skipped", "reason": message[:300],
+            saved = db.save_youtube_if(self.conn, job_id, state, {**base, "state": "skipped", "reason": message[:300],
                                                                   "at": int(time.time())})
         except Exception:  # noqa: BLE001 - 'queued'로 남아 업로드 스레드가 다음 확인 때 다시 판단
             log.exception("작업 %s번 유튜브 건너뜀 기록 실패", job_id)
@@ -1205,7 +1455,7 @@ class Orchestrator:
         if not saved:
             log.info("작업 %s번 유튜브 상태가 바뀌어 건너뜀을 기록하지 않음", job_id)
             return
-        self._send_youtube_manual(job_id, message, kit, video=video)
+        self._send_youtube_notice(job_id, message)
 
     def recheck_news_gate(self, job: dict[str, Any]) -> dict[str, Any]:
         """뉴스 주제 글의 판정이 오늘 것이 아니면 다시 확인해 저장한다(아침 자동 발행 직전).
@@ -1373,6 +1623,10 @@ def run_forever(services: Services, stop: threading.Event | None = None) -> None
                     except Exception:  # noqa: BLE001
                         log.exception("멈춘 유튜브 업로드 정리 실패")
                     while not stop.is_set():
+                        try:
+                            orch.reconcile_youtube_uploads()
+                        except Exception:  # noqa: BLE001
+                            log.exception("실패한 유튜브 업로드 확인 실패")
                         try:
                             job_id = orch.next_youtube_job()
                             if job_id is not None:

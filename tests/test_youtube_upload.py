@@ -4,8 +4,8 @@ from types import SimpleNamespace
 import pytest
 
 from src.config import Settings
-from src.youtube_upload import (UploadSettings, YouTubeError, YouTubeUploader, _tags, save_token,
-                                shorts_url, video_body)
+from src.youtube_upload import (UploadSettings, YouTubeError, YouTubeNotSentError, YouTubeUploader, _tags,
+                                save_token, shorts_url, video_body)
 
 
 class Resp:
@@ -167,3 +167,75 @@ def test_recent_videos_includes_published_at_and_raises_on_error():
         YouTubeUploader(S, session=SeqSess([ch, Resp(403, {"error": {"errors": [{"reason": "quotaExceeded"}]}})])).recent_videos()
     with pytest.raises(YouTubeError, match="연결 오류"):
         YouTubeUploader(S, session=SeqSess([ch, pl, ConnectionError("끊김")])).recent_videos()
+
+
+def test_upload_distinguishes_not_sent_before_put_and_uncertain_after_put(tmp_path):
+    v = tmp_path / "short.mp4"
+    v.write_bytes(b"mp4data")
+
+    # 1) PUT 시작 전 실패 -> YouTubeNotSentError (YouTubeError의 하위 클래스)
+    assert issubclass(YouTubeNotSentError, YouTubeError)
+
+    # session() 실패(로그인 오류)
+    class BadSessionUploader(YouTubeUploader):
+        def session(self):
+            raise YouTubeError("유튜브 로그인이 풀림")
+
+    with pytest.raises(YouTubeNotSentError, match="로그인이 풀림"):
+        BadSessionUploader(S).upload(v, "t", "d", [])
+
+    # 파일 읽기 실패
+    with pytest.raises(YouTubeNotSentError, match="파일 읽기"):
+        YouTubeUploader(S, session=Sess(Resp(200, headers={"Location": "u"}), Resp(200, {"id": "a"}))).upload(
+            tmp_path / "missing.mp4", "t", "d", []
+        )
+
+    # 시작 요청(POST) 연결 오류·비정상 응답·Location 없음
+    class PostErrSess(Sess):
+        def post(self, url, **kw):
+            raise ConnectionError("시작 연결 끊김")
+
+    with pytest.raises(YouTubeNotSentError, match="업로드 시작 연결 오류"):
+        YouTubeUploader(S, session=PostErrSess()).upload(v, "t", "d", [])
+    with pytest.raises(YouTubeNotSentError, match="quotaExceeded"):
+        YouTubeUploader(S, session=Sess(Resp(403, {"error": {"errors": [{"reason": "quotaExceeded"}]}}))).upload(v, "t", "d", [])
+    with pytest.raises(YouTubeNotSentError, match="업로드 시작 실패"):
+        YouTubeUploader(S, session=Sess(Resp(200, headers={}))).upload(v, "t", "d", [])
+
+    # 2) PUT 시작 뒤 실패 -> 그냥 YouTubeError (YouTubeNotSentError 아님)
+    class BadJsonResp(Resp):
+        def json(self):
+            raise ValueError("broken json")
+
+    for done_resp in (
+        ConnectionError("전송 중 끊김"),
+        Resp(500, {"error": {"message": "backendError"}}),
+        BadJsonResp(200),
+        Resp(200, {}),
+    ):
+        with pytest.raises(YouTubeError) as exc_info:
+            YouTubeUploader(S, session=Sess(Resp(200, headers={"Location": "u"}), done_resp)).upload(v, "t", "d", [])
+        assert not isinstance(exc_info.value, YouTubeNotSentError)
+
+
+def test_recent_videos_warns_when_videos_response_misses_playlist_ids(caplog):
+    class SeqSess:
+        def __init__(self, resps):
+            self.resps = list(resps)
+
+        def get(self, url, **kw):
+            return self.resps.pop(0)
+
+    ch = Resp(200, {"items": [{"snippet": {"title": "잘체크"},
+                               "contentDetails": {"relatedPlaylists": {"uploads": "UU1"}}}]})
+    pl = Resp(200, {"items": [{"contentDetails": {"videoId": "VID1"}},
+                              {"contentDetails": {"videoId": "VID_MISSING"}}]})
+    vids = Resp(200, {"items": [{
+        "id": "VID1",
+        "snippet": {"title": "쇼츠1", "publishedAt": "2026-12-26T09:15:30Z"},
+        "status": {"privacyStatus": "public"},
+    }]})
+    with caplog.at_level("WARNING"):
+        out = YouTubeUploader(S, session=SeqSess([ch, pl, vids])).recent_videos()
+    assert [v["id"] for v in out] == ["VID1"]
+    assert any("일부 영상이 빠짐" in rec.message and "VID_MISSING" in rec.message for rec in caplog.records)

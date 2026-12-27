@@ -139,3 +139,71 @@ def test_cheon_followed_by_man_is_one_amount():
 def test_decimal_with_trailing_zero_is_same_number():
     assert numbers_missing_from_post(shorts_content("연 4.5% 고정금리"), "<p>2026년 연 4.50%</p>", all_digits=True) == []
     assert numbers_missing_from_post(shorts_content("연 4.5% 고정금리"), "<p>2026년 연 4.52%</p>", all_digits=True) == ["장면 1: 4.5"]
+
+
+def test_equivalent_time_expressions_match_both_ways():
+    # 쇼츠 '저녁 6시' <-> 글 '18시' / '18:00' 양방향
+    assert numbers_missing_from_post(shorts_content("마감은 저녁 6시까지"), "<p>2026년 마감 18시</p>", all_digits=True) == []
+    assert numbers_missing_from_post(shorts_content("마감은 저녁 6시까지"), "<p>2026년 마감 18:00</p>", all_digits=True) == []
+    assert numbers_missing_from_post(shorts_content("마감은 18시까지"), "<p>2026년 마감 저녁 6시</p>", all_digits=True) == []
+    assert numbers_missing_from_post(shorts_content("마감은 18:00까지"), "<p>2026년 마감 저녁 6시</p>", all_digits=True) == []
+    assert numbers_missing_from_post(shorts_content("마감은 18:00까지"), "<p>2026년 마감 18시</p>", all_digits=True) == []
+    # 시+분 포함
+    assert numbers_missing_from_post(shorts_content("저녁 6시 30분 마감"), "<p>2026년 18:30 마감</p>", all_digits=True) == []
+    assert numbers_missing_from_post(shorts_content("저녁 6시 30분 마감"), "<p>2026년 18시 30분 마감</p>", all_digits=True) == []
+    assert numbers_missing_from_post(shorts_content("18:30 마감"), "<p>2026년 저녁 6시 30분 마감</p>", all_digits=True) == []
+    # 오전·새벽·아침·낮·오후·밤
+    assert numbers_missing_from_post(shorts_content("오전 9시 시작"), "<p>2026년 09:00 시작</p>", all_digits=True) == []
+    assert numbers_missing_from_post(shorts_content("09:00 시작"), "<p>2026년 아침 9시 시작</p>", all_digits=True) == []
+    assert numbers_missing_from_post(shorts_content("새벽 2시 30분 점검"), "<p>2026년 02:30 점검</p>", all_digits=True) == []
+    assert numbers_missing_from_post(shorts_content("오전 12시 마감"), "<p>2026년 00:00 마감</p>", all_digits=True) == []
+    assert numbers_missing_from_post(shorts_content("낮 12시 발표"), "<p>2026년 12:00 발표</p>", all_digits=True) == []
+    assert numbers_missing_from_post(shorts_content("낮 2시 발표"), "<p>2026년 14시 발표</p>", all_digits=True) == []
+    assert numbers_missing_from_post(shorts_content("오후 12시 시작"), "<p>2026년 12:00 시작</p>", all_digits=True) == []
+    assert numbers_missing_from_post(shorts_content("오후 3시 마감"), "<p>2026년 15:00 마감</p>", all_digits=True) == []
+    assert numbers_missing_from_post(shorts_content("밤 11시 마감"), "<p>2026년 23시 마감</p>", all_digits=True) == []
+    assert numbers_missing_from_post(shorts_content("밤 12시 마감"), "<p>2026년 24시 마감</p>", all_digits=True) == []
+    assert numbers_missing_from_post(shorts_content("밤 12시 마감"), "<p>2026년 00:00 마감</p>", all_digits=True) == []
+    assert numbers_missing_from_post(shorts_content("24시 마감"), "<p>2026년 밤 12시 마감</p>", all_digits=True) == []
+
+
+def test_different_or_ambiguous_times_are_still_reported():
+    # 정말 다른 시각
+    assert numbers_missing_from_post(shorts_content("저녁 7시 마감"), "<p>2026년 18시 마감</p>", all_digits=True) == ["장면 1: 7"]
+    assert numbers_missing_from_post(shorts_content("저녁 6시 30분 마감"), "<p>2026년 18시 마감</p>", all_digits=True) == [
+        "장면 1: 6", "장면 1: 30"]
+    assert numbers_missing_from_post(shorts_content("18:30 마감"), "<p>2026년 저녁 6시 마감</p>", all_digits=True) == [
+        "장면 1: 18", "장면 1: 30"]
+    assert numbers_missing_from_post(shorts_content("오전 6시 마감"), "<p>2026년 18시 마감</p>", all_digits=True) == ["장면 1: 6"]
+    # 'N시 반'은 뒤에 조사가 붙어도 정각(18시)으로 보지 않고 30분으로 본다
+    assert numbers_missing_from_post(shorts_content("저녁 6시 반 마감"), "<p>2026년 18시 마감</p>", all_digits=True) == ["장면 1: 6"]
+    assert numbers_missing_from_post(shorts_content("저녁 6시 반까지 마감"), "<p>2026년 18시 마감</p>", all_digits=True) == ["장면 1: 6"]
+    assert numbers_missing_from_post(shorts_content("저녁 6시 반에 마감"), "<p>2026년 18시 마감</p>", all_digits=True) == ["장면 1: 6"]
+    assert numbers_missing_from_post(shorts_content("저녁 6시 반엔 마감"), "<p>2026년 18시 마감</p>", all_digits=True) == ["장면 1: 6"]
+    # 앞말 없는 '6시'는 18시와 같다고 보지 않음(양방향)
+    assert numbers_missing_from_post(shorts_content("6시 마감"), "<p>2026년 18시 마감</p>", all_digits=True) == ["장면 1: 6"]
+    assert numbers_missing_from_post(shorts_content("18시 마감"), "<p>2026년 6시 마감</p>", all_digits=True) == ["장면 1: 18"]
+
+
+def test_half_past_time_and_non_half_words():
+    # 'N시 반'(+조사) = 30분(18:30 / 18시 30분과 양방향 일치)
+    assert numbers_missing_from_post(shorts_content("저녁 6시 반 마감"), "<p>2026년 18:30 마감</p>", all_digits=True) == []
+    assert numbers_missing_from_post(shorts_content("저녁 6시 반까지"), "<p>2026년 18시 30분까지</p>", all_digits=True) == []
+    assert numbers_missing_from_post(shorts_content("저녁 6시 반에 시작"), "<p>2026년 18:30 시작</p>", all_digits=True) == []
+    assert numbers_missing_from_post(shorts_content("18:30 마감"), "<p>2026년 저녁 6시 반까지</p>", all_digits=True) == []
+    assert numbers_missing_from_post(shorts_content("18시 30분 시작"), "<p>2026년 저녁 6시 반에 시작</p>", all_digits=True) == []
+    assert numbers_missing_from_post(shorts_content("18시 반부터"), "<p>2026년 저녁 6시 30분부터</p>", all_digits=True) == []
+    # '반드시'·'반납'·'반도체'처럼 다른 낱말이면 정각(18:00)
+    assert numbers_missing_from_post(shorts_content("저녁 6시 반드시 확인"), "<p>2026년 18시 확인</p>", all_digits=True) == []
+    assert numbers_missing_from_post(shorts_content("저녁 6시 반납 마감"), "<p>2026년 18:00 마감</p>", all_digits=True) == []
+    assert numbers_missing_from_post(shorts_content("저녁 6시 반도체 발표"), "<p>2026년 18시 발표</p>", all_digits=True) == []
+    assert numbers_missing_from_post(shorts_content("저녁 6시 반드시 확인"), "<p>2026년 18:30 확인</p>", all_digits=True) == ["장면 1: 6"]
+
+
+def test_non_time_numbers_do_not_match_times():
+    # 글의 18세·18만 원·18시간은 저녁 6시의 근거가 되지 않는다
+    post = "<p>2026년 만 18세 이상, 지원금 18만 원, 처리 18시간 이내</p>"
+    assert numbers_missing_from_post(shorts_content("저녁 6시 마감"), post, all_digits=True) == ["장면 1: 6"]
+    # '6시간'·'저녁 6시간'은 시각이 아니다
+    assert numbers_missing_from_post(shorts_content("6시간 이내 처리"), "<p>2026년 18시 마감</p>", all_digits=True) == ["장면 1: 6"]
+    assert numbers_missing_from_post(shorts_content("저녁 6시간 운영"), "<p>2026년 18시 마감</p>", all_digits=True) == ["장면 1: 6"]

@@ -346,7 +346,7 @@ def daily_slots(day: date, count: int, min_gap_seconds: float, tz, salt: str = "
 
 
 def pick_queued(states: dict[int, dict[str, Any]], now: float, tz: Any = None) -> int | None:
-    """대기 중(queued)인 작업 중 지금 올릴 수 있는 가장 앞선 작업 번호(not_before·retry_after·at 순)."""
+    """대기 중(queued)인 작업 중 지금 올릴 수 있는 가장 앞선 작업 번호(not_before·retry_after·check_retry_after·at 순)."""
     from zoneinfo import ZoneInfo
     tz = tz or ZoneInfo("Asia/Seoul")
     here = datetime.fromtimestamp(now, tz)
@@ -355,6 +355,13 @@ def pick_queued(states: dict[int, dict[str, Any]], now: float, tz: Any = None) -
         return None
     eligible: list[tuple[float, int]] = []
     for job_id, s in queued_states:
+        cra = s.get("check_retry_after")
+        if cra is not None:
+            try:
+                if float(cra) > now:
+                    continue
+            except (TypeError, ValueError):
+                log.warning("작업 %s번 check_retry_after 형식 오류로 무시: %r", job_id, cra)
         nb = s.get("not_before")
         if nb is not None:
             if not isinstance(nb, str) or not _NOT_BEFORE_RE.match(nb):

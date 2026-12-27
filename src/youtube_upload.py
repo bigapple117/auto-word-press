@@ -31,7 +31,11 @@ MAX_TAGS_CHARS = 450     # 유튜브 태그 합계 한도 500자보다 조금 �
 
 
 class YouTubeError(Exception):
-    """업로드 실패(사람이 직접 올리도록 안내로 넘어감)."""
+    """업로드 실패(올라갔는지 불확실하거나 조회 오류)."""
+
+
+class YouTubeNotSentError(YouTubeError):
+    """영상 본문 전송(PUT)을 시작하기 전에 난 실패 — 유튜브에 올라가지 않은 것이 확실함."""
 
 
 @dataclass(frozen=True)
@@ -123,28 +127,50 @@ class YouTubeUploader:
         return self._session
 
     def upload(self, video: Path, title: str, description: str, hashtags: list[str]) -> str:
-        """영상을 올리고 영상 ID를 돌려준다. 실패하면 YouTubeError."""
-        sess = self.session()
+        """영상을 올리고 영상 ID를 돌려준다.
+        PUT 시작 전 실패(로그인·파일 읽기·시작 요청·Location 없음)는 YouTubeNotSentError,
+        PUT 시작 뒤 실패(연결 오류·상태 코드·응답 해석·ID 없음)는 YouTubeError."""
+        try:
+            sess = self.session()
+        except YouTubeNotSentError:
+            raise
+        except YouTubeError as exc:
+            raise YouTubeNotSentError(str(exc)) from exc
+        except Exception as exc:  # noqa: BLE001 - 인증·세션 준비 실패
+            raise YouTubeNotSentError(f"유튜브 연결 준비 실패: {exc.__class__.__name__}") from exc
         body = video_body(title, description, hashtags, self.settings)
-        size = video.stat().st_size
+        # 쇼츠는 10MB 안팎이라 PUT 전에 미리 읽는다(파일 읽기 실패도 전송 전 실패로 구분)
+        try:
+            payload = video.read_bytes()
+        except Exception as exc:  # noqa: BLE001
+            raise YouTubeNotSentError(f"영상 파일 읽기 실패: {exc.__class__.__name__}") from exc
         try:
             start = sess.post(UPLOAD_URL, params={"uploadType": "resumable", "part": "snippet,status"},
                               data=json.dumps(body), timeout=TIMEOUT,
                               headers={"Content-Type": "application/json; charset=UTF-8",
                                        "X-Upload-Content-Type": "video/mp4",
-                                       "X-Upload-Content-Length": str(size)})
-            if start.status_code != 200 or not start.headers.get("Location"):
-                raise YouTubeError(f"업로드 시작 실패 {start.status_code}: {_reason(start)}")
-            # 쇼츠는 10MB 안팎이라 메모리로 읽는다(로그인 갱신으로 다시 보낼 때도 처음부터 보낼 수 있게)
-            done = sess.put(start.headers["Location"], data=video.read_bytes(), timeout=TIMEOUT,
-                            headers={"Content-Type": "video/mp4"})
-        except YouTubeError:
+                                       "X-Upload-Content-Length": str(len(payload))})
+        except YouTubeNotSentError:
             raise
-        except Exception as exc:  # noqa: BLE001 - 네트워크 오류 등
+        except Exception as exc:  # noqa: BLE001 - 시작 요청 전/중 연결 오류(본문 미전송)
+            raise YouTubeNotSentError(f"업로드 시작 연결 오류: {exc.__class__.__name__}") from exc
+        location = start.headers.get("Location")
+        if start.status_code != 200 or not location:
+            raise YouTubeNotSentError(f"업로드 시작 실패 {start.status_code}: {_reason(start)}")
+        try:
+            done = sess.put(location, data=payload, timeout=TIMEOUT,
+                            headers={"Content-Type": "video/mp4"})
+        except Exception as exc:  # noqa: BLE001 - PUT을 시작한 뒤 오류: 올라갔는지 불확실
             raise YouTubeError(f"업로드 중 연결 오류: {exc.__class__.__name__}") from exc
         if done.status_code not in (200, 201):
             raise YouTubeError(f"업로드 실패 {done.status_code}: {_reason(done)}")
-        video_id = (done.json() or {}).get("id")
+        try:
+            done_data = done.json() or {}
+        except Exception as exc:  # noqa: BLE001
+            raise YouTubeError(f"업로드 응답 해석 실패: {exc.__class__.__name__}") from exc
+        if not isinstance(done_data, dict):
+            raise YouTubeError("업로드 응답 형식이 올바르지 않음")
+        video_id = done_data.get("id")
         if not video_id:
             raise YouTubeError("업로드 응답에 영상 ID가 없음")
         return video_id
@@ -188,6 +214,12 @@ class YouTubeUploader:
         if not ids:
             return []
         vids = self._get_json(sess, "videos", {"part": "snippet,status", "id": ",".join(ids)}, "최근 영상 상세 조회")
+        items = vids.get("items", [])
+        returned_ids = {v.get("id") for v in items if isinstance(v, dict)}
+        missing_ids = [vid for vid in ids if vid not in returned_ids]
+        if missing_ids:
+            log.warning("최근 영상 상세 조회에서 일부 영상이 빠짐(%s/%s): %s",
+                        len(missing_ids), len(ids), ", ".join(missing_ids[:10]))
         return [{"channel": item.get("snippet", {}).get("title"), "id": v["id"], "title": v["snippet"]["title"],
                  "publishedAt": v["snippet"].get("publishedAt"),
                  "categoryId": v["snippet"].get("categoryId"),
@@ -196,7 +228,7 @@ class YouTubeUploader:
                  "privacyStatus": v["status"].get("privacyStatus"),
                  "madeForKids": v["status"].get("selfDeclaredMadeForKids", v["status"].get("madeForKids")),
                  "containsSyntheticMedia": v["status"].get("containsSyntheticMedia")}
-                for v in vids.get("items", [])]
+                for v in items]
 
 
 def shorts_url(video_id: str) -> str:

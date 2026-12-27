@@ -8,7 +8,7 @@ from __future__ import annotations
 import html
 import re
 from decimal import Decimal, InvalidOperation
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from src.content_schema import MasterContent
 
@@ -110,6 +110,8 @@ class Amount:
     digits: str     # 첫 숫자의 쉼표 뺀 모양(단위 없는 숫자 비교용)
     value: int      # 원 단위로 바꾼 값(단위 있는 금액 비교용)
     unit: int       # 가장 작은 자리(만 원 단위로 말했으면 10000, '1.5억'이면 1000만)
+    start: int = field(default=0, repr=False, compare=False)
+    end: int = field(default=0, repr=False, compare=False)
 
 
 def amounts(text: str) -> list[Amount]:
@@ -131,7 +133,8 @@ def amounts(text: str) -> list[Amount]:
         if (out and prev_unit == 10 ** 3 and prev_end == m.start() and m.group(2) == "만"
                 and "." not in digits and value < 10 ** 7 and out[-1].raw.endswith("천")):
             last = out[-1]
-            out[-1] = Amount(text[starts[-1]:m.end()], last.digits, last.value * 10 ** 4 + value, 10 ** 4)
+            out[-1] = Amount(text[starts[-1]:m.end()], last.digits, last.value * 10 ** 4 + value, 10 ** 4,
+                             starts[-1], m.end())
             prev_end, prev_unit = m.end(), 10 ** 4
             continue
         # '36만 9천'처럼 더 작은 단위가 이어지거나, '14만 8,000'처럼 큰 단위의 남은 자리를 숫자로 채운 경우
@@ -140,9 +143,11 @@ def amounts(text: str) -> list[Amount]:
         joined = right_after and ((m.group(2) and 1 < unit < prev_unit) or tail)
         if joined:
             last = out[-1]
-            out[-1] = Amount(text[starts[-1]:m.end()], last.digits, last.value + value, unit)
+            out[-1] = Amount(text[starts[-1]:m.end()], last.digits, last.value + value, unit,
+                             starts[-1], m.end())
         else:
-            out.append(Amount(m.group(0).rstrip(","), digits, value, unit))
+            raw = m.group(0).rstrip(",")
+            out.append(Amount(raw, digits, value, unit, m.start(), m.start() + len(raw)))
             starts.append(m.start())
         prev_end, prev_unit = m.end(), unit
     return out
@@ -168,6 +173,99 @@ def _same_amount(said: Amount, written: int) -> bool:
 # 쇼츠 제목의 '30초 정리'·'30초 핵심 체크'는 영상 길이를 뜻하는 말이라 글과 비교하지 않는다(12-14, 33번 오탐).
 VIDEO_LENGTH_PHRASE = re.compile(r"(?<![\d.,])\d{1,2}초\s*(?=(?:핵심\s*)?(?:정리|체크|요약))")
 
+# 'N시 반' 뒤에 조사·시각 접미사('반까지', '반에' 등)가 붙으면 30분, '반드시'·'반납' 같은 다른 낱말이면 정각
+_BAN_SUFFIX = (
+    r"(?:까지(?:는|도|만)?|부터(?:는|도|만)?|에(?:서(?:는|도|만)?|는|도|만)?|"
+    r"쯤(?:에|부터|까지|은|도|만)?|경(?:에|부터|까지|은|도|만)?|으로(?:는|도|만)?|"
+    r"이(?:면|나|고|며|라(?:면|도|서)?|다|에요|야)?|입니다|엔|[은을도만과])?"
+)
+
+# 24시간으로 바꿀 수 있는 시각 표기: 앞말(오전·새벽·아침·낮·오후·저녁·밤)+N시(M분/반)/H:MM, 13~24시(M분/반), HH:MM
+_TIME_RE = re.compile(
+    r"(?P<pre>오전|새벽|아침|낮|오후|저녁|밤)\s*"
+    r"(?:(?P<ph>1[0-2]|0?\d)(?!\d)\s*시(?!간)"
+    r"(?:\s*(?P<pm>\d{1,2})\s*분|(?P<pban>\s*반" + _BAN_SUFFIX + r"(?![가-힣])))?"
+    r"|(?P<pch>1[0-2]|0?\d):(?P<pcm>\d{2})(?![\d:]))"
+    r"|(?<![\d.,:])(?P<h24>1[3-9]|2[0-4])\s*시(?!간)"
+    r"(?:\s*(?P<m24>\d{1,2})\s*분|(?P<ban24>\s*반" + _BAN_SUFFIX + r"(?![가-힣])))?"
+    r"|(?<![\d.,:])(?P<ch>\d{2}):(?P<cm>\d{2})(?![\d:])"
+)
+
+
+def _prefix_to_24h(prefix: str, hour: int, minute: int) -> frozenset[tuple[int, int]]:
+    if not 0 <= minute <= 59:
+        return frozenset()
+    if prefix == "오전":
+        if 0 <= hour <= 11:
+            return frozenset({(hour, minute)})
+        if hour == 12:
+            return frozenset({(0, minute)})
+    elif prefix in ("새벽", "아침"):
+        if 0 <= hour <= 11:
+            return frozenset({(hour, minute)})
+    elif prefix == "낮":
+        if hour == 12:
+            return frozenset({(12, minute)})
+        if 1 <= hour <= 5:
+            return frozenset({(hour + 12, minute)})
+    elif prefix == "오후":
+        if 1 <= hour <= 11:
+            return frozenset({(hour + 12, minute)})
+        if hour == 12:
+            return frozenset({(12, minute)})
+    elif prefix == "저녁":
+        if 1 <= hour <= 11:
+            return frozenset({(hour + 12, minute)})
+    elif prefix == "밤":
+        if 6 <= hour <= 11:
+            return frozenset({(hour + 12, minute)})
+        if hour == 12:
+            return frozenset({(24, 0), (0, 0)}) if minute == 0 else frozenset({(0, minute)})
+    return frozenset()
+
+
+def _time_spans(text: str) -> list[tuple[int, int, frozenset[tuple[int, int]]]]:
+    """글자 위치와 함께 24시간 (시, 분)으로 바꿀 수 있는 시각 표기를 찾는다."""
+    out: list[tuple[int, int, frozenset[tuple[int, int]]]] = []
+    for m in _TIME_RE.finditer(text):
+        pre = m.group("pre")
+        if pre is not None:
+            if m.group("ph") is not None:
+                h = int(m.group("ph"))
+                minute = 30 if m.group("pban") is not None else (int(m.group("pm")) if m.group("pm") is not None else 0)
+            else:
+                h, minute = int(m.group("pch")), int(m.group("pcm"))
+            times = _prefix_to_24h(pre, h, minute)
+        elif m.group("h24") is not None:
+            h = int(m.group("h24"))
+            minute = 30 if m.group("ban24") is not None else (int(m.group("m24")) if m.group("m24") is not None else 0)
+            if (13 <= h <= 23 and 0 <= minute <= 59) or (h == 24 and minute == 0):
+                times = frozenset({(h, minute)})
+            else:
+                times = frozenset()
+        else:
+            h, minute = int(m.group("ch")), int(m.group("cm"))
+            if (0 <= h <= 23 and 0 <= minute <= 59) or (h == 24 and minute == 0):
+                times = frozenset({(h, minute)})
+            else:
+                times = frozenset()
+        if times:
+            out.append((m.start(), m.end(), times))
+    return out
+
+
+def _matches_written_time(
+    a: Amount,
+    text_times: list[tuple[int, int, frozenset[tuple[int, int]]]],
+    written_times: set[tuple[int, int]],
+) -> bool:
+    if not written_times or a.unit != 1 or "." in a.digits:
+        return False
+    for start, end, times in text_times:
+        if start <= a.start and a.end <= end and (times & written_times):
+            return True
+    return False
+
 
 def numbers_missing_from_post(content: MasterContent, post_html: str, all_digits: bool = False) -> list[str]:
     """쇼츠 영상(제목·대사)과 유튜브 설명에 쓰는 숫자 중 지금 글 본문에 없는 것을 '어디: 숫자'로 돌려준다.
@@ -177,10 +275,14 @@ def numbers_missing_from_post(content: MasterContent, post_html: str, all_digits
     한 자리 정수(장면 번호·'3개월' 등)는 흔하고 판단에 도움이 안 돼 제외한다. 결과는 '확인 요청'으로만 쓴다.
     all_digits면 한 자리 정수도 비교한다(사람이 보지 않고 올리는 유튜브 자동 업로드 판단용: 3개월→6개월 같은 수정도 잡음).
     """
-    written = amounts(post_text(post_html))
+    plain = post_text(post_html)
+    written = amounts(plain)
     written_digits = {a.digits for a in written}
     written_decimals = {_decimal(a.digits) for a in written} - {None}
     written_values = [a.value for a in written]
+    written_times: set[tuple[int, int]] = set()
+    for _, _, times in _time_spans(plain):
+        written_times.update(times)
     places = [("쇼츠 제목", VIDEO_LENGTH_PHRASE.sub("", content.shorts.title))]
     places += [(f"장면 {i}", s.narration) for i, s in enumerate(content.shorts.scenes, 1)]
     # 화면에만 보이는 글자(위쪽 질문, 장면 카드)도 확인한다: 글을 고친 뒤 카드에 옛 숫자가 남을 수 있음
@@ -190,6 +292,7 @@ def numbers_missing_from_post(content: MasterContent, post_html: str, all_digits
     places += [("유튜브 설명", content.meta_description), ("정보 기준", content.reference_note)]
     missing: list[str] = []
     for where, text in places:
+        text_times = _time_spans(text)
         for a in amounts(text):
             if a.unit > 1:
                 found = any(_same_amount(a, w) for w in written_values)
@@ -197,6 +300,8 @@ def numbers_missing_from_post(content: MasterContent, post_html: str, all_digits
                 found = a.digits in written_digits or _decimal(a.digits) in written_decimals   # 4.5와 4.50은 같은 값
             else:   # 값으로만 비교: '369,000원'과 글의 '36만 9천 원'은 같고, '36원'과 '36만 원'은 다르다
                 found = (len(a.digits) < 2 and not all_digits) or a.value in written_values
+            if not found:
+                found = _matches_written_time(a, text_times, written_times)
             item = f"{where}: {a.raw}"
             if not found and item not in missing:
                 missing.append(item)
