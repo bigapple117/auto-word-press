@@ -47,6 +47,7 @@ CODEX_EFFORT = "high"
 GEMINI_MODEL = "gemini-4-neon-high"
 AI_TIMEOUT = 300                 # 초. 시험 때 20~30초(아침 재확인 중엔 버튼 처리가 멈추므로 짧게)
 GATE_TIMEOUT = 30
+MAX_NOTE_CHARS = 1000            # 갱신 지적. 뒤쪽 공식 주소를 스스로 고치기가 읽으므로 잘리지 않게 넉넉히
 MAX_ARTICLE_CHARS = 12000
 MAX_SOURCE_CHARS = 14000         # agy는 질문을 명령줄로 받으므로(한 인자 128KB) 전체를 짧게 유지
 MAX_PROMPT_CHARS = 32000         # 한글 3바이트 × 32000 ≈ 96KB < 128KB(제목·주소가 길어도 넘지 않게 마지막에 자름)
@@ -245,7 +246,7 @@ def evaluate(conn: sqlite3.Connection, topic: str, cp: dict[str, Any], checker: 
             reasons.append(f"{who}: 지금 신청 가능한지 확인 안 됨")
             codes.append("not_open")
         if verdict.needs_update:
-            note = verdict.update_note[:300]
+            note = verdict.update_note[:MAX_NOTE_CHARS]
             result["update_note"] = note
             reasons.append(f"{who}: 글 내용 갱신 필요 - {note or '이유 안 적음'}")
             codes.append("needs_update")

@@ -121,6 +121,12 @@ def test_ai_says_no(conn, verdict, reason):
     assert gate["ok"] is False and reason in line and verdict.reason in line
 
 
+def test_update_note_keeps_source_url_at_the_end(conn):
+    url = "https://nhuf.molit.go.kr/FP/FP08/FP0804/FP080402.jsp?article=1"
+    v = Verdict(exists=True, open_now=True, needs_update=True, update_note="가" * 400 + f"([공지]({url}))", reason="운영 중")
+    assert url in news_gate.evaluate(conn, "주제", cp(), checker(v)[0], NOW)["update_note"]
+
+
 def test_parse_finds_json_in_text():
     v = news_gate._parse('설명\n{"exists": true, "open_now": false, "needs_update": false, "reason": "마감"}\n끝')
     assert v.exists and not v.open_now
