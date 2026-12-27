@@ -52,7 +52,12 @@ class ClipConnectError(ClipError):
 
 
 class ClipLoginRequired(ClipError):
-    """로그아웃·자동입력 방지 화면: 사람이 원격 화면에서 로그인해야 함."""
+    """로그아웃·자동입력 방지 화면: 사람이 원격 화면에서 로그인해야 함.
+    sent=False는 파일 전송 전 확인, sent=True는 파일을 보낸 뒤 확인."""
+
+    def __init__(self, message: str = "", *, sent: bool = False) -> None:
+        super().__init__(message)
+        self.sent = sent
 
 
 @dataclass(frozen=True)
@@ -115,6 +120,17 @@ class ClipUploader:
                                + shlex.quote(command)],
                               capture_output=True, text=True, timeout=timeout)
 
+    def _chrome_active(self) -> bool:
+        """에이서 클립 크롬 서비스가 이미 켜져 있는지 확인한다."""
+        try:
+            r = self._ssh(f"systemctl --user is-active {self.settings.service}")
+        except subprocess.TimeoutExpired as exc:
+            raise ClipConnectError(f"에이서 SSH 연결 시간 초과({exc.timeout}초)") from exc
+        if r.returncode == 255:
+            detail = (r.stderr or r.stdout or "").strip()[:200]
+            raise ClipConnectError(f"에이서 SSH 연결 실패: {detail or '종료 코드 255'}")
+        return r.returncode == 0 and (r.stdout or "").strip() == "active"
+
     def start_chrome(self) -> None:
         s = self.settings
         # 클립 크롬이 꺼져 있는데 조종 포트를 다른 크롬이 쓰고 있으면, 그 크롬에 붙어 '로그인 필요'로 오판한다(12-11).
@@ -175,6 +191,7 @@ class ClipUploader:
         초안 주소가 생긴 뒤 실패하면 ClipError 메시지에 초안 주소를 담는다(사람이 이어서 처리)."""
         if not video.exists():
             raise ClipError(f"영상 파일이 없습니다: {video.name}")
+        was_active = self._chrome_active()   # 사용자가 로그인하려고 켜 둔 크롬이면 끝나고 끄지 않는다
         tunnel = None
         try:
             self.start_chrome()
@@ -207,30 +224,85 @@ class ClipUploader:
                         tunnel.kill()
                 except Exception as exc:  # noqa: BLE001 - 정리 실패가 원래 오류를 덮지 않게
                     log.warning("에이서 클립 터널 종료 실패: %s", exc)
-            try:
-                self.stop_chrome()
-            except Exception as exc:  # noqa: BLE001 - 정리 실패가 원래 오류를 덮지 않게
-                log.warning("에이서 클립 크롬 끄기 실패: %s", exc)
+            if not was_active:
+                try:
+                    self.stop_chrome()
+                except Exception as exc:  # noqa: BLE001 - 정리 실패가 원래 오류를 덮지 않게
+                    log.warning("에이서 클립 크롬 끄기 실패: %s", exc)
 
-    def _check_login(self, page: Any) -> None:
+    def check_login(self) -> None:
+        """에이서 클립 크롬으로 업로드 화면만 열어 로그인 여부를 확인하고 새로 연 탭만 닫는다.
+        확인 시작 때 서비스가 이미 켜져 있었으면(사용자가 직접 로그인 중일 수 있음) 끝나고 끄지 않는다."""
+        was_active = self._chrome_active()
+        started_by_us = False
+        tunnel = None
+        try:
+            if not was_active:
+                self.start_chrome()
+                started_by_us = True
+            tunnel = self.open_tunnel()
+            self.wait_cdp()
+            from playwright.sync_api import sync_playwright
+            with sync_playwright() as pw:
+                try:
+                    browser = pw.chromium.connect_over_cdp(f"http://127.0.0.1:{self.settings.local_port}", timeout=60_000)
+                except Exception as exc:  # noqa: BLE001
+                    raise ClipConnectError(f"에이서 크롬 조종 연결 실패: {str(exc)[:200]}") from exc
+                ctx = browser.contexts[0] if browser.contexts else browser.new_context()
+                page = ctx.new_page()
+                try:
+                    page.goto(UPLOAD_URL, wait_until="domcontentloaded", timeout=60_000)
+                    page.wait_for_timeout(3000)
+                    self._check_login(page, sent=False)
+                    if "/web/upload" not in page.url:
+                        raise ClipError(f"업로드 화면이 열리지 않았습니다({page.url[:80]}).")
+                finally:
+                    try:
+                        page.close()
+                    except Exception:  # noqa: BLE001
+                        pass
+        finally:
+            if tunnel is not None:
+                try:
+                    tunnel.terminate()
+                    try:
+                        tunnel.wait(timeout=10)
+                    except subprocess.TimeoutExpired:
+                        tunnel.kill()
+                except Exception as exc:  # noqa: BLE001 - 정리 실패가 원래 오류를 덮지 않게
+                    log.warning("에이서 클립 터널 종료 실패: %s", exc)
+            if started_by_us:
+                try:
+                    self.stop_chrome()
+                except Exception as exc:  # noqa: BLE001 - 정리 실패가 원래 오류를 덮지 않게
+                    log.warning("에이서 클립 크롬 끄기 실패: %s", exc)
+
+    def _check_login(self, page: Any, *, sent: bool = False) -> None:
         try:
             body = page.locator("body").inner_text(timeout=5000)
         except Exception:  # noqa: BLE001
             body = ""
         if is_login_page(page.url, body):
-            raise ClipLoginRequired("네이버 로그인이 풀렸거나 자동입력 방지 화면이 떴습니다.")
+            raise ClipLoginRequired("네이버 로그인이 풀렸거나 자동입력 방지 화면이 떴습니다.", sent=sent)
 
     def _fill(self, page: Any, video: Path, description: str, shot_path: Path) -> ClipResult:
         page.goto(UPLOAD_URL, wait_until="domcontentloaded", timeout=60_000)
         page.wait_for_timeout(3000)
-        self._check_login(page)
+        self._check_login(page, sent=False)
         if "/web/upload" not in page.url:
             raise ClipError(f"업로드 화면이 열리지 않았습니다({page.url[:80]}).")
-        page.locator("input[type=file]").first.set_input_files(str(video), timeout=DRAFT_WAIT * 1000)
+        picker = page.locator("input[type=file]").first
+        try:
+            picker.wait_for(state="attached", timeout=60_000)
+        except Exception as exc:  # noqa: BLE001 - 늦게 로그인 화면으로 넘어간 경우(아직 아무것도 안 보냄)
+            self._check_login(page, sent=False)
+            raise ClipError("업로드 화면에서 파일 선택 칸을 찾지 못했습니다.") from exc
+        self._check_login(page, sent=False)
+        picker.set_input_files(str(video), timeout=DRAFT_WAIT * 1000)
         try:
             page.wait_for_url("**/web/draft/**", timeout=DRAFT_WAIT * 1000)
         except Exception as exc:  # noqa: BLE001
-            self._check_login(page)
+            self._check_login(page, sent=True)
             raise ClipError("영상을 보냈지만 초안 화면으로 넘어가지 않았습니다. 클립 크리에이터스 초안 목록을 확인해 주세요.") from exc
         draft = page.url
         try:

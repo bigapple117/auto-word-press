@@ -117,6 +117,9 @@ class FakeWP:
             return self.edited[post_id]
         return next(html for pid, html in self.drafts.values() if pid == post_id)
 
+    def get_post_modified(self, post_id):
+        return getattr(self, "modified", {}).get(post_id, "2020-01-01T00:00:00")
+
     def delete_job_media(self, job_id, draft_id=None):
         self.deleted_media.append(job_id)
         return []
@@ -2112,12 +2115,17 @@ def test_clip_failure_never_retries(env):
 
 def test_clip_login_required_asks_remote_login(env):
     orch, svc, conn, _ = env
+    from src import login_watch
     from src.clip_upload import ClipLoginRequired
-    svc.clip = FakeClip(fail=ClipLoginRequired("로그인 풀림"))
+
+    # sent=True(파일 전송 뒤 로그인 화면) -> failed + 원격 로그인 안내 + login_watch 풀림 기록
+    svc.clip = FakeClip(fail=ClipLoginRequired("로그인 풀림", sent=True))
     job_id = _publish(env)
     svc.telegram.texts.clear()
     assert orch.finish_clip(job_id) == "failed"
-    assert "원격 화면에서 로그인 필요" in svc.telegram.texts[0]
+    assert len(svc.telegram.texts) == 1 and "다시 로그인해 주세요" in svc.telegram.texts[0]
+    assert "직접 올려" not in svc.telegram.texts[0]
+    assert login_watch.is_ok(svc.settings.data_dir, "clip") is False
 
 
 def test_clip_rechecks_numbers_before_upload(env):
@@ -3117,3 +3125,308 @@ def test_reconcile_uncertain_deadline_counts_from_failure_record(env):
     assert orch.reconcile_youtube_uploads(now=recovered + 2 * 3600 + 60) == [jid]
     yt = db.get_job(conn, jid)["checkpoint"]["youtube"]
     assert yt["state"] == "failed" and yt["reconciled"] is True
+
+
+# ── [A] 마감 지난 쇼츠 건너뛰기 ──────────────────────────────────────
+def test_deadline_expired_skips_youtube_and_clip_into_digest_only(env):
+    import json
+    from src import digest
+    orch, svc, conn, _ = env
+    svc.youtube = FakeYouTube()
+    svc.clip = FakeClip()
+    job_id = _publish(env)
+    pid = db.get_job(conn, job_id)["post_id"]
+    # 숫자 대조를 통과하도록 본문에 기존 숫자를 유지하되, 반복 표현 없이 명백한 지난 마감일을 넣는다
+    svc.wp.edited = {
+        pid: "<p>2,200만 원 3,200만 원 2026년 2025년 신청 기간: 2025년 11월 1일 ~ 2025년 11월 20일</p>"
+    }
+    svc.telegram.texts.clear()
+
+    assert orch.finish_upload(job_id) is None and svc.youtube.calls == []
+    assert orch.finish_clip(job_id) == "skipped" and svc.clip.calls == []
+
+    job = db.get_job(conn, job_id)
+    yt = job["checkpoint"]["youtube"]
+    clip = job["checkpoint"]["clip"]
+    assert yt["state"] == "skipped" and "11월 20일" in yt["reason"] and "started_at" not in yt
+    assert clip["state"] == "skipped" and "11월 20일" in clip["reason"] and "started_at" not in clip
+    # 바로 알림을 보내지 않고 하루 요약에만 남긴다
+    assert svc.telegram.texts == []
+    items = json.loads((svc.settings.data_dir / digest.FILE).read_text(encoding="utf-8"))["items"]
+    assert any("유튜브에 올리지 않았습니다" in i and "11월 20일" in i for i in items)
+    assert any("네이버 클립에 올리지 않았습니다" in i and "11월 20일" in i for i in items)
+
+
+def test_deadline_check_failure_does_not_skip_upload(env, monkeypatch):
+    orch, svc, conn, _ = env
+    svc.youtube = FakeYouTube()
+    svc.clip = FakeClip()
+    job_id = _publish(env)
+    calls = {"n": 0}
+    orig_get = svc.wp.get_post_content
+
+    def flaky_get(post_id):
+        calls["n"] += 1
+        # shorts_number_check(1·3번째)는 성공하고, 마감 확인용 읽기(2·4번째)는 실패
+        if calls["n"] in (2, 4):
+            raise RuntimeError("일시적 읽기 오류")
+        return orig_get(post_id)
+
+    monkeypatch.setattr(svc.wp, "get_post_content", flaky_get)
+    assert orch.finish_upload(job_id) == "https://youtube.com/shorts/VID123"
+    assert orch.finish_clip(job_id) == "drafted"
+
+
+# ── [B] 클립 check_login & sent 구분 ─────────────────────────────────
+def test_clip_check_login_preserves_already_running_chrome_and_other_tabs(monkeypatch):
+    import subprocess
+    from src.clip_upload import ClipLoginRequired, ClipSettings, ClipUploader
+
+    class FakeLocator:
+        def __init__(self, text):
+            self._text = text
+
+        def inner_text(self, timeout=5000):
+            return self._text
+
+    class FakePage:
+        def __init__(self, url, body=""):
+            self.url = url
+            self._body = body
+            self.closed = False
+            self.gotos = []
+
+        def goto(self, url, **kw):
+            self.gotos.append(url)
+
+        def wait_for_timeout(self, ms):
+            pass
+
+        def locator(self, sel):
+            return FakeLocator(self._body)
+
+        def close(self):
+            self.closed = True
+
+    class FakeTunnel:
+        def __init__(self):
+            self.terminated = False
+
+        def terminate(self):
+            self.terminated = True
+
+        def wait(self, timeout=10):
+            return 0
+
+        def kill(self):
+            pass
+
+    def run_check(service_active: bool, page: FakePage):
+        u = ClipUploader(ClipSettings())
+        events = []
+        tunnel = FakeTunnel()
+        _install_fake_playwright(monkeypatch, page=page)
+        monkeypatch.setattr(
+            u, "_ssh",
+            lambda cmd, timeout=40: subprocess.CompletedProcess(
+                ["ssh"], 0 if service_active else 3,
+                stdout="active\n" if service_active else "inactive\n", stderr="",
+            ),
+        )
+        monkeypatch.setattr(u, "start_chrome", lambda: events.append("start"))
+        monkeypatch.setattr(u, "stop_chrome", lambda: events.append("stop"))
+        monkeypatch.setattr(u, "open_tunnel", lambda: tunnel)
+        monkeypatch.setattr(u, "wait_cdp", lambda: None)
+        return u, events, tunnel
+
+    # 1) 이미 켜져 있던 chrome-clip -> start/stop 모두 안 부름, 새 탭만 닫음
+    p_ok = FakePage("https://clipcreators.naver.com/web/upload")
+    u, events, t = run_check(True, p_ok)
+    u.check_login()
+    assert events == [] and p_ok.closed and t.terminated
+
+    # 2) 이미 켜져 있는데 로그아웃 상태 -> ClipLoginRequired(sent=False), 그래도 크롬은 끄지 않음!
+    p_login = FakePage("https://nid.naver.com/nidlogin.login")
+    u, events, t = run_check(True, p_login)
+    with pytest.raises(ClipLoginRequired) as exc:
+        u.check_login()
+    assert exc.value.sent is False and events == [] and p_login.closed and t.terminated
+
+    # 3) 원래 꺼져 있었으면 켜고 끝나고 끈다
+    p_off = FakePage("https://clipcreators.naver.com/web/upload")
+    u, events, t = run_check(False, p_off)
+    u.check_login()
+    assert events == ["start", "stop"] and p_off.closed and t.terminated
+
+
+def test_clip_fill_sets_sent_false_before_file_and_true_after_file(tmp_path):
+    from src.clip_upload import ClipLoginRequired, ClipSettings, ClipUploader
+
+    class FakeLoc:
+        def __init__(self, body="", on_set=None):
+            self._body, self._on_set = body, on_set
+
+        @property
+        def first(self):
+            return self
+
+        def inner_text(self, timeout=5000):
+            return self._body
+
+        def wait_for(self, state=None, timeout=0):
+            pass
+
+        def set_input_files(self, path, timeout=0):
+            if self._on_set:
+                self._on_set()
+
+    class PageBefore:
+        url = "https://nid.naver.com/nidlogin.login"
+
+        def goto(self, url, **kw):
+            pass
+
+        def wait_for_timeout(self, ms):
+            pass
+
+        def locator(self, sel):
+            return FakeLoc()
+
+    class PageAfter:
+        url = "https://clipcreators.naver.com/web/upload"
+
+        def goto(self, url, **kw):
+            pass
+
+        def wait_for_timeout(self, ms):
+            pass
+
+        def locator(self, sel):
+            return FakeLoc()
+
+        def wait_for_url(self, pattern, timeout=0):
+            self.url = "https://nid.naver.com/nidlogin.login"
+            raise TimeoutError("redirected to login")
+
+    u = ClipUploader(ClipSettings())
+    v = tmp_path / "s.mp4"
+    v.write_bytes(b"mp4")
+    with pytest.raises(ClipLoginRequired) as e1:
+        u._fill(PageBefore(), v, "설명", tmp_path / "shot.png")
+    assert e1.value.sent is False
+
+    with pytest.raises(ClipLoginRequired) as e2:
+        u._fill(PageAfter(), v, "설명", tmp_path / "shot.png")
+    assert e2.value.sent is True
+
+
+# ── [B] 오케스트레이터 로그인 감시·대기열 복귀·하루 한도·reconcile 보호 ─
+def test_finish_upload_and_clip_requeue_on_presend_login_without_daily_quota_loss(env):
+    from dataclasses import replace
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    from src import login_watch
+    from src.clip_upload import ClipLoginRequired
+    from src.youtube_upload import YouTubeNotSentError
+
+    orch, svc, conn, _ = env
+    svc.settings = replace(svc.settings, youtube_daily_max=1, clip_daily_max=1)
+    svc.youtube = FakeYouTube(fail=YouTubeNotSentError("유튜브 로그인이 풀림", login_required=True))
+    svc.clip = FakeClip(fail=ClipLoginRequired("네이버 로그인 풀림", sent=False))
+
+    j1 = _publish(env)
+    svc.telegram.requests.clear()
+    j2 = _publish(env)
+    db.save_checkpoint(conn, j1, "youtube", {"state": "queued", "post_url": "https://jalcheck.com/1/", "at": 100})
+    db.save_checkpoint(conn, j2, "youtube", {"state": "queued", "post_url": "https://jalcheck.com/2/", "at": 200})
+    db.save_checkpoint(conn, j1, "clip", {"state": "queued", "post_url": "https://jalcheck.com/1/", "at": 100})
+    db.save_checkpoint(conn, j2, "clip", {"state": "queued", "post_url": "https://jalcheck.com/2/", "at": 200})
+    svc.telegram.texts.clear()
+
+    # 전송 전 로그인 오류 -> failed/재시도 소모 없이 원래 순서(at=100)로 queued 복귀, started_at 없음
+    assert orch.finish_upload(j1) is None
+    assert orch.finish_clip(j1) == "queued"
+
+    yt1 = db.get_job(conn, j1)["checkpoint"]["youtube"]
+    cl1 = db.get_job(conn, j1)["checkpoint"]["clip"]
+    assert yt1["state"] == "queued" and yt1["at"] == 100 and "started_at" not in yt1 and "retries" not in yt1
+    assert cl1["state"] == "queued" and cl1["at"] == 100 and "started_at" not in cl1
+    assert login_watch.is_ok(svc.settings.data_dir, "youtube") is False
+    assert login_watch.is_ok(svc.settings.data_dir, "clip") is False
+    assert any("유튜브 다시 로그인" in t for t in svc.telegram.texts)
+    assert any("클립용 크롬에서 네이버에 다시 로그인" in t for t in svc.telegram.texts)
+
+    # 하루 한도가 1이어도 되돌린 시도는 횟수에 안 들어가므로, 같은 날 j1이 여전히 1순위로 선택된다
+    noon = datetime(2026, 12, 27, 21, 30, tzinfo=ZoneInfo("Asia/Seoul")).timestamp()
+    assert orch.next_youtube_job(now=noon) == j1
+    assert orch.next_clip_job(now=noon) == j1
+
+
+def test_upload_steps_skip_queue_while_logged_out_and_resume_after_relogin(env):
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    orch, svc, conn, _ = env
+    kst = ZoneInfo("Asia/Seoul")
+    yt_state = {"expired": True}
+    clip_state = {"expired": True}
+
+    svc.youtube = FakeYouTube()
+    svc.youtube.check_login = lambda: (_ for _ in ()).throw(
+        __import__("src.youtube_upload", fromlist=["YouTubeLoginRequired"]).YouTubeLoginRequired("풀림")
+    ) if yt_state["expired"] else None
+    svc.clip = FakeClip()
+    svc.clip.check_login = lambda: (_ for _ in ()).throw(
+        __import__("src.clip_upload", fromlist=["ClipLoginRequired"]).ClipLoginRequired("풀림", sent=False)
+    ) if clip_state["expired"] else None
+
+    jid = _publish(env)
+    db.save_checkpoint(conn, jid, "youtube", {"state": "queued", "post_url": "https://jalcheck.com/1/", "at": 10})
+    db.save_checkpoint(conn, jid, "clip", {"state": "queued", "post_url": "https://jalcheck.com/1/", "at": 10})
+    svc.telegram.texts.clear()
+
+    # 1) 풀림 감지 -> 업로드 안 함
+    t1 = datetime(2026, 12, 27, 21, 0, tzinfo=kst)
+    orch.youtube_upload_step(now=t1)
+    orch.clip_upload_step(now=t1)
+    assert svc.youtube.calls == [] and svc.clip.calls == []
+
+    # 2) 재로그인 후 재확인 간격 경과 -> 복구 알림 + 자동으로 이어서 업로드
+    yt_state["expired"] = False
+    clip_state["expired"] = False
+    orch.youtube_upload_step(now=datetime(2026, 12, 27, 21, 15, tzinfo=kst))
+    assert len(svc.youtube.calls) == 1
+    assert any("유튜브] 다시 로그인된 것을 확인했습니다" in t for t in svc.telegram.texts)
+
+    orch.clip_upload_step(now=datetime(2026, 12, 28, 21, 30, tzinfo=kst))
+    assert len(svc.clip.calls) == 1
+    assert any("네이버 클립] 다시 로그인된 것을 확인했습니다" in t for t in svc.telegram.texts)
+
+
+def test_public_ok_and_reconcile_do_not_lock_or_give_up_on_youtube_login_error(env):
+    from src import login_watch
+    from src.youtube_upload import YouTubeLoginRequired
+
+    orch, svc, conn, _ = env
+    svc.youtube = FakeYouTube(
+        privacy=YouTubeLoginRequired("유튜브 로그인이 풀림"),
+        recent=YouTubeLoginRequired("유튜브 로그인이 풀림"),
+    )
+    j_done = _publish(env)
+    svc.telegram.requests.clear()
+    j_fail = _publish(env)
+    t0 = 1_800_000_000
+    db.save_checkpoint(conn, j_done, "youtube", {"state": "done", "video_id": "V1", "started_at": t0 - 100, "at": t0 - 100})
+    db.save_checkpoint(conn, j_fail, "youtube", {"state": "failed", "started_at": t0, "queued_at": t0, "at": t0})
+    svc.telegram.texts.clear()
+
+    # 1) _youtube_public_ok: 로그인 조회 실패로 공개 확인 잠금(privacy_notified)을 찍지 않는다
+    assert orch._youtube_public_ok(db.youtube_states(conn)) is False
+    assert "privacy_notified" not in db.get_job(conn, j_done)["checkpoint"]["youtube"]
+    assert "privacy_notified" not in db.get_job(conn, j_fail)["checkpoint"]["youtube"]
+    assert login_watch.is_ok(svc.settings.data_dir, "youtube") is False
+
+    # 2) reconcile_youtube_uploads: 2시간이 훨씬 지나도 로그인 오류면 포기(reconciled)하지 않는다
+    assert orch.reconcile_youtube_uploads(now=t0 + 5 * 3600) == []
+    yt_fail = db.get_job(conn, j_fail)["checkpoint"]["youtube"]
+    assert yt_fail["state"] == "failed" and "reconciled" not in yt_fail

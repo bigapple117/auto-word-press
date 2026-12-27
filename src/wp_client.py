@@ -312,6 +312,10 @@ class WordPressClient:
         p = self._request("GET", f"/posts/{int(post_id)}", params={"context": "edit", "_fields": "content"})
         return p["content"]["raw"]
 
+    def get_post_modified(self, post_id: int) -> str:
+        """글을 마지막으로 고친 시각(워드프레스 시간대, 예: 2026-12-27T19:40:00)."""
+        return self._request("GET", f"/posts/{int(post_id)}", params={"context": "edit", "_fields": "modified"})["modified"]
+
     def publish(self, job_id: int, post_id: int) -> WPPost:
         """이 작업의 임시 글을 발행한다. 이미 발행됐으면 그대로 돌려준다(두 번 눌러도 안전)."""
         with job_lock(job_id, self.lock_dir):

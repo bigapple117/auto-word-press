@@ -23,7 +23,7 @@ import sqlite3
 import threading
 import time
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator
 from zoneinfo import ZoneInfo
@@ -34,14 +34,14 @@ from src.content_schema import MasterContent
 from src.pipeline import (PipelineError, Services, gather_sources, gathered_usable, job_dir, make_content,
                           make_draft, make_tts, make_video,
                           pick_media, request_approval, sources_from)
-from src import api_pause, auto_refresh, credit_gate, daily_guard, digest, freshness, news_gate, refresh, relay_watch, self_fix, source_watch, topic_service
+from src import api_pause, auto_refresh, credit_gate, daily_guard, deadline, digest, freshness, login_watch, news_gate, refresh, relay_watch, self_fix, source_watch, topic_service
 from src.daily_guard import DailyGuard
 from src.telegram_notifier import CreditAction, Decision, NextAction, RefreshCommand, StaleAction, TelegramError, TopicAction
 from src.wp_client import WPError
 from src.clip_upload import (ClipConnectError, ClipLoginRequired,
                              pick_next as pick_next_upload, pick_queued as pick_queued_upload)
-from src.youtube_upload import YouTubeNotSentError, shorts_url
-from src.youtube_kit import MAX_REPORTED_NUMBERS, build_upload_kit, numbers_missing_from_post
+from src.youtube_upload import YouTubeNotSentError, is_login_required as is_youtube_login_error, shorts_url
+from src.youtube_kit import MAX_REPORTED_NUMBERS, build_upload_kit, numbers_missing_from_post, post_text
 
 log = logging.getLogger(__name__)
 
@@ -888,6 +888,112 @@ class Orchestrator:
         more = len(missing) - MAX_REPORTED_NUMBERS
         return ", ".join(missing[:MAX_REPORTED_NUMBERS]) + (f" 외 {more}개" if more > 0 else "")
 
+    @staticmethod
+    def _job_written_date(job: dict[str, Any], fallback: date) -> date:
+        """글이 쓰인 날(KST). created_at이 없거나 못 읽으면 fallback."""
+        raw = job.get("created_at")
+        if isinstance(raw, str) and raw.strip():
+            try:
+                dt = datetime.fromisoformat(raw.strip().replace("Z", "+00:00"))
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=timezone.utc)
+                return dt.astimezone(KST).date()
+            except ValueError:
+                pass
+        return fallback
+
+    def _deadline_expired(self, job: dict[str, Any], content: MasterContent) -> date | None:
+        """발행된 워드프레스 글의 신청 마감이 분명히 지났으면 그 마감일. 읽기 실패·예외·애매하면 None."""
+        post_id = job.get("post_id")
+        if not post_id:
+            return None
+        try:
+            body = post_text(self.svc.wp.get_post_content(post_id))
+        except Exception as exc:  # noqa: BLE001 - 읽기 실패면 건너뛰지 않고 그대로 올림
+            log.warning("작업 %s번 마감 확인용 글 읽기 실패: %s", job.get("id"), exc)
+            return None
+        title = ""
+        get_title = getattr(self.svc.wp, "get_post_title", None)
+        if callable(get_title):
+            try:
+                title = get_title(post_id) or ""
+            except Exception:  # noqa: BLE001
+                title = ""
+        title = title or job.get("title") or content.title or ""
+        today = datetime.now(KST).date()
+        try:   # 갱신된 글의 연도 없는 날짜는 고친 날 기준으로 본다(옛 해로 보면 아직 안 지난 마감을 지났다고 오판)
+            modified = date.fromisoformat(self.svc.wp.get_post_modified(post_id)[:10])
+            written = max(self._job_written_date(job, modified), modified)
+            return deadline.expired_on(f"{title}\n{body}", written, today)
+        except Exception as exc:  # noqa: BLE001 - 판정 예외면 건너뛰지 않고 그대로 올림
+            log.warning("작업 %s번 마감 판정 오류: %s", job.get("id"), exc)
+            return None
+
+    def _queued_count(self, service: str) -> int:
+        states = db.youtube_states(self.conn) if service == "youtube" else db.clip_states(self.conn)
+        return sum(1 for s in states.values() if isinstance(s, dict) and s.get("state") == "queued")
+
+    def check_youtube_login(self, now: datetime | None = None) -> bool:
+        """유튜브 로그인 상태를 필요할 때 확인한다. 정상(또는 일시 연결 오류)이면 True, 풀렸으면 False."""
+        if self.svc.youtube is None:
+            return False
+        probe = getattr(self.svc.youtube, "check_login", None)
+        if not callable(probe):
+            return login_watch.is_ok(self.svc.settings.data_dir, "youtube")
+        return login_watch.check_if_due(
+            self.svc.settings.data_dir, "youtube", probe,
+            self.svc.telegram.send_text, lambda: self._queued_count("youtube"), now=now,
+        )
+
+    def check_clip_login(self, now: datetime | None = None) -> bool:
+        """네이버 클립 로그인 상태를 필요할 때 확인한다. 정상(또는 일시 연결 오류)이면 True, 풀렸으면 False."""
+        clip = getattr(self.svc, "clip", None)
+        if clip is None:
+            return False
+        probe = getattr(clip, "check_login", None)
+        if not callable(probe):
+            return login_watch.is_ok(self.svc.settings.data_dir, "clip")
+        return login_watch.check_if_due(
+            self.svc.settings.data_dir, "clip", probe,
+            self.svc.telegram.send_text, lambda: self._queued_count("clip"), now=now,
+        )
+
+    def youtube_upload_step(self, now: datetime | None = None) -> None:
+        """유튜브 업로드 스레드의 한 차례 반복(로그인 확인 → 실패 정리 → 다음 영상 업로드)."""
+        yt_ok = True
+        try:
+            yt_ok = self.check_youtube_login(now=now)
+        except Exception:  # noqa: BLE001
+            log.exception("유튜브 로그인 상태 확인 실패")
+        now_ts = now.timestamp() if now is not None else None
+        try:
+            self.reconcile_youtube_uploads(now=now_ts)
+        except Exception:  # noqa: BLE001
+            log.exception("실패한 유튜브 업로드 확인 실패")
+        if yt_ok:
+            try:
+                job_id = self.next_youtube_job(now=now_ts)
+                if job_id is not None:
+                    self.finish_upload(job_id)
+            except Exception:  # noqa: BLE001 - 장부 기록 실패 등: 다음 확인 때 다시 판단
+                log.exception("유튜브 업로드 스레드 오류")
+
+    def clip_upload_step(self, now: datetime | None = None) -> None:
+        """네이버 클립 업로드 스레드의 한 차례 반복(로그인 확인 → 다음 영상 업로드)."""
+        clip_ok = True
+        try:
+            clip_ok = self.check_clip_login(now=now)
+        except Exception:  # noqa: BLE001
+            log.exception("네이버 클립 로그인 상태 확인 실패")
+        if clip_ok:
+            now_ts = now.timestamp() if now is not None else None
+            try:
+                job_id = self.next_clip_job(now=now_ts)
+                if job_id is not None:
+                    self.finish_clip(job_id)
+            except Exception:  # noqa: BLE001 - 장부 기록 실패 등: 다음 확인 때 다시 판단
+                log.exception("네이버 클립 업로드 스레드 오류")
+
     def _upload_plan(self, job: dict[str, Any], mismatch: str | None) -> tuple[str, str]:
         """유튜브를 어떻게 할지: ("done", 쇼츠 주소) / ("upload", "") / ("queued", "") / ("skip", 안내) / ("manual", "")."""
         if self.svc.youtube is None:
@@ -1035,6 +1141,8 @@ class Orchestrator:
                     videos = self.svc.youtube.recent_videos(limit=50)
                 except Exception as exc:  # noqa: BLE001 - 조회 오류면 다음 확인 때 다시 본다
                     log.warning("작업 %s번 유튜브 최근 영상 조회 실패: %s", rec_id, exc)
+                    if is_youtube_login_error(exc):
+                        login_watch.mark_expired(self.svc.settings.data_dir, "youtube", self.svc.telegram.send_text)
                     return False
                 after: list[dict[str, Any]] = []
                 for v in videos:
@@ -1078,6 +1186,8 @@ class Orchestrator:
             status = self.svc.youtube.privacy_status(video_id)
         except Exception as exc:  # noqa: BLE001 - 조회 오류면 다음 확인 때 다시 본다
             log.warning("작업 %s번 유튜브 공개 상태 조회 실패(%s): %s", last_id, video_id, exc)
+            if is_youtube_login_error(exc):
+                login_watch.mark_expired(self.svc.settings.data_dir, "youtube", self.svc.telegram.send_text)
             return False
         if status == "public":
             return True
@@ -1167,6 +1277,16 @@ class Orchestrator:
                               "이 쇼츠는 건너뛰고 다음 쇼츠로 넘어갑니다.",
                               clear_check_failed=True)
             return None
+        due = self._deadline_expired(job, content)
+        if due is not None:
+            reason = f"신청 마감({due.month}월 {due.day}일)이 지나 유튜브에 올리지 않았습니다."
+            if self._skip_upload(job_id, state, reason, clear_check_failed=True, notify=False):
+                topic = job.get("topic") or content.title or f"작업 {job_id}"
+                digest.add(
+                    self.svc.settings.data_dir,
+                    f"작업 {job_id}번 '{topic}': 신청 마감({due.month}월 {due.day}일)이 지나 유튜브에 올리지 않았습니다",
+                )
+            return None
         if "check_failed_at" in state or "check_retry_after" in state:
             cleared = {k: v for k, v in state.items() if k not in ("check_failed_at", "check_retry_after")}
             if not db.save_youtube_if(self.conn, job_id, state, cleared):
@@ -1189,6 +1309,19 @@ class Orchestrator:
         try:
             video_id = self.svc.youtube.upload(video, kit.title, kit.description, kit.hashtags)
         except Exception as exc:  # noqa: BLE001 - 전송 전 실패만 1회 재시도, 전송 중 실패는 확인만
+            if is_youtube_login_error(exc):
+                log.warning("작업 %s번 유튜브 업로드 전 로그인 풀림(%s) — 대기열로 되돌림", job_id, exc)
+                requeued = {k: v for k, v in state.items()
+                            if k not in ("started_at", "error", "not_sent", "reconciled")}
+                requeued["state"] = "queued"
+                requeued["at"] = queued_at
+                try:
+                    if not db.save_youtube_if(self.conn, job_id, state, requeued):
+                        log.info("작업 %s번 유튜브 상태가 바뀌어 로그인 풀림 대기열 복귀를 건너뜀", job_id)
+                except Exception:  # noqa: BLE001 - 'uploading'으로 남아도 다시 올리지 않으니 안전
+                    log.exception("작업 %s번 유튜브 로그인 풀림 대기열 복귀 저장 실패", job_id)
+                login_watch.mark_expired(self.svc.settings.data_dir, "youtube", self.svc.telegram.send_text)
+                return None
             not_sent = isinstance(exc, YouTubeNotSentError)
             log.warning("작업 %s번 유튜브 자동 업로드 실패(not_sent=%s): %s", job_id, not_sent, exc)
             failed_state = {**state, "state": "failed", "error": str(exc)[:300], "at": int(time.time())}
@@ -1339,6 +1472,8 @@ class Orchestrator:
             videos = self.svc.youtube.recent_videos(limit=YOUTUBE_RECONCILE_LIMIT)
         except Exception as exc:  # noqa: BLE001 - 조회 오류면 아무것도 바꾸지 않고 최소 10분 뒤 다시
             log.warning("실패한 유튜브 업로드 확인용 최근 영상 조회 실패: %s", exc)
+            if is_youtube_login_error(exc):
+                login_watch.mark_expired(self.svc.settings.data_dir, "youtube", self.svc.telegram.send_text)
             self._yt_reconcile_retry_at = now_ts + YOUTUBE_RECONCILE_INTERVAL
             return changed
         if not isinstance(videos, list):
@@ -1514,6 +1649,17 @@ class Orchestrator:
             return self._end_clip(job_id, clean, "skipped",
                                   f"올리기 직전 확인에서 글과 숫자가 다릅니다({mismatch}). "
                                   "이 쇼츠는 건너뛰고 다음 쇼츠로 넘어갑니다.")
+        due = self._deadline_expired(job, content)
+        if due is not None:
+            clean = {k: v for k, v in state.items() if k not in ("check_failed_at", "check_retry_after")}
+            reason = f"신청 마감({due.month}월 {due.day}일)이 지나 네이버 클립에 올리지 않았습니다."
+            ended = self._end_clip(job_id, clean, "skipped", reason, notify=False)
+            topic = job.get("topic") or content.title or f"작업 {job_id}"
+            digest.add(
+                self.svc.settings.data_dir,
+                f"작업 {job_id}번 '{topic}': 신청 마감({due.month}월 {due.day}일)이 지나 네이버 클립에 올리지 않았습니다",
+            )
+            return ended
         started = int(time.time())
         queued_at = state["at"] if state.get("at") is not None else started
         clean = {k: v for k, v in state.items() if k not in ("check_failed_at", "check_retry_after")}
@@ -1550,11 +1696,29 @@ class Orchestrator:
                 )
             return "queued"
         except ClipLoginRequired as exc:
-            log.warning("작업 %s번 클립: 로그인 필요(%s)", job_id, exc)
-            return self._end_clip(job_id, state, "failed",
-                                  "네이버 클립 자동 업로드를 멈췄습니다: 원격 화면에서 로그인 필요. 에이서 원격 화면에서 "
-                                  "클립용 크롬(chrome-clip)으로 네이버에 다시 로그인해 주세요. 이 쇼츠는 직접 올려 주세요"
-                                  "(영상·클립 설명은 업로드 안내 메시지에 있습니다).")
+            log.warning("작업 %s번 클립: 로그인 필요(sent=%s): %s", job_id, exc.sent, exc)
+            if not exc.sent:
+                requeued = {
+                    "state": "queued",
+                    "post_url": post_url,
+                    "at": queued_at,
+                }
+                if clean.get("not_before") is not None:
+                    requeued["not_before"] = clean["not_before"]
+                try:
+                    db.save_checkpoint(self.conn, job_id, "clip", requeued)
+                except Exception:  # noqa: BLE001 - uploading으로 남고 재시작 때 recover_clip_uploads가 처리
+                    log.exception("작업 %s번 클립 로그인 풀림 대기열 복귀 기록 실패", job_id)
+                    raise
+                login_watch.mark_expired(self.svc.settings.data_dir, "clip", self.svc.telegram.send_text)
+                return "queued"
+            ended = self._end_clip(job_id, state, "failed",
+                                   "영상을 보낸 뒤 네이버 로그인이 풀려 중복을 막으려고 다시 올리지 않습니다.", notify=False)
+            digest.add(self.svc.settings.data_dir,
+                       f"작업 {job_id}번: 영상을 보낸 뒤 네이버 로그인이 풀려, 중복을 막으려고 클립에 다시 올리지 않습니다")
+            # 풀림 안내는 login_watch가 보낸다(전송에 실패하면 다음 확인 때 다시 보냄)
+            login_watch.mark_expired(self.svc.settings.data_dir, "clip", self.svc.telegram.send_text)
+            return ended
         except Exception as exc:  # noqa: BLE001 - 연결 실패 외에는 다시 올리지 않고 건너뜀
             log.warning("작업 %s번 클립 자동 업로드 실패: %s", job_id, exc)
             return self._end_clip(job_id, state, "failed",
@@ -1611,7 +1775,8 @@ class Orchestrator:
             fixed.append(job_id)
         return fixed
 
-    def _end_clip(self, job_id: int, state: dict[str, Any], end: str, message: str) -> str:
+    def _end_clip(self, job_id: int, state: dict[str, Any], end: str, message: str,
+                  notify: bool = True) -> str:
         """자동 업로드를 끝낸 기록(skipped/failed)을 남긴 뒤 안내한다. 기록 실패는 그대로 올린다
         ('queued'면 잠시 뒤 다시 판단, 'uploading'이면 다시 올리지 않음)."""
         clean = {k: v for k, v in state.items() if k not in ("retry_after", "connect_noted")}
@@ -1620,18 +1785,19 @@ class Orchestrator:
                                                            "at": int(time.time())})
         except Exception:  # noqa: BLE001
             log.exception("작업 %s번 클립 기록 실패", job_id)
-            if state.get("started_at"):
+            if notify and state.get("started_at"):
                 self._clip_notice(job_id, f"[작업 {job_id}] {message}")
             raise
-        self._clip_notice(job_id, f"[작업 {job_id}] {message}")
+        if notify:
+            self._clip_notice(job_id, f"[작업 {job_id}] {message}")
         return end
 
     def _skip_upload(self, job_id: int, state: dict[str, Any], message: str,
-                     clear_check_failed: bool = False) -> None:
+                     clear_check_failed: bool = False, notify: bool = True) -> bool:
         """자동 업로드를 건너뛰기로 기록한 뒤 짧게 알린다. 포기 기록('skipped')을 남긴 뒤에만 알린다."""
         if pick_queued_upload(db.youtube_states(self.conn), time.time(), KST) != job_id:
             log.info("작업 %s번 유튜브 건너뜀 직전 대기열 순서가 바뀌어 건너뛰지 않음", job_id)
-            return
+            return False
         base = ({k: v for k, v in state.items() if k not in ("check_failed_at", "check_retry_after")}
                 if clear_check_failed else state)
         try:
@@ -1642,8 +1808,10 @@ class Orchestrator:
             raise
         if not saved:
             log.info("작업 %s번 유튜브 상태가 바뀌어 건너뜀을 기록하지 않음", job_id)
-            return
-        self._send_youtube_notice(job_id, message)
+            return False
+        if notify:
+            self._send_youtube_notice(job_id, message)
+        return True
 
     def recheck_news_gate(self, job: dict[str, Any]) -> dict[str, Any]:
         """뉴스 주제 글의 판정이 오늘 것이 아니면 다시 확인해 저장한다(아침 자동 발행 직전).
@@ -1811,16 +1979,7 @@ def run_forever(services: Services, stop: threading.Event | None = None) -> None
                     except Exception:  # noqa: BLE001
                         log.exception("멈춘 유튜브 업로드 정리 실패")
                     while not stop.is_set():
-                        try:
-                            orch.reconcile_youtube_uploads()
-                        except Exception:  # noqa: BLE001
-                            log.exception("실패한 유튜브 업로드 확인 실패")
-                        try:
-                            job_id = orch.next_youtube_job()
-                            if job_id is not None:
-                                orch.finish_upload(job_id)
-                        except Exception:  # noqa: BLE001 - 장부 기록 실패 등: 다음 확인 때 다시 판단
-                            log.exception("유튜브 업로드 스레드 오류")
+                        orch.youtube_upload_step()
                         stop.wait(YOUTUBE_CHECK_SECONDS)
                 finally:
                     conn.close()
@@ -1836,12 +1995,7 @@ def run_forever(services: Services, stop: threading.Event | None = None) -> None
                 except Exception:  # noqa: BLE001
                     log.exception("멈춘 네이버 클립 업로드 정리 실패")
                 while not stop.is_set():
-                    try:
-                        job_id = orch.next_clip_job()
-                        if job_id is not None:
-                            orch.finish_clip(job_id)
-                    except Exception:  # noqa: BLE001 - 장부 기록 실패 등: 다음 확인 때 다시 판단
-                        log.exception("네이버 클립 업로드 스레드 오류")
+                    orch.clip_upload_step()
                     stop.wait(CLIP_CHECK_SECONDS)
 
             threading.Thread(target=clip_upload, name="clip-upload", daemon=True).start()

@@ -4,8 +4,8 @@ from types import SimpleNamespace
 import pytest
 
 from src.config import Settings
-from src.youtube_upload import (UploadSettings, YouTubeError, YouTubeNotSentError, YouTubeUploader, _tags,
-                                save_token, shorts_url, video_body)
+from src.youtube_upload import (UploadSettings, YouTubeError, YouTubeLoginRequired, YouTubeNotSentError,
+                                YouTubeUploader, _tags, is_login_required, save_token, shorts_url, video_body)
 
 
 class Resp:
@@ -100,21 +100,52 @@ def test_revoked_token_is_deleted(tmp_path, monkeypatch):
     tok.write_text('{"refresh_token":"r","client_id":"c","client_secret":"s","token":"x","expiry":"2000-01-01T00:00:00Z"}')
     monkeypatch.setattr(Credentials, "refresh", lambda self, req: (_ for _ in ()).throw(
         RefreshError("invalid_grant: Token has been expired or revoked.")))
-    with pytest.raises(yu.YouTubeError):
+    with pytest.raises(yu.YouTubeLoginRequired):
         yu.load_credentials(tok)
     assert not tok.exists()
 
 
-def test_transient_refresh_error_keeps_token(tmp_path, monkeypatch):
+def test_missing_token_raises_login_required(tmp_path):
+    from src import youtube_upload as yu
+    with pytest.raises(yu.YouTubeLoginRequired):
+        yu.load_credentials(tmp_path / "missing.json")
+
+
+def test_transient_refresh_and_network_errors_keep_token_and_are_not_login_required(tmp_path, monkeypatch):
     from google.auth.exceptions import RefreshError
     from google.oauth2.credentials import Credentials
     from src import youtube_upload as yu
     tok = tmp_path / "t.json"
     tok.write_text('{"refresh_token":"r","client_id":"c","client_secret":"s","token":"x","expiry":"2000-01-01T00:00:00Z"}')
     monkeypatch.setattr(Credentials, "refresh", lambda self, req: (_ for _ in ()).throw(RefreshError("server_error")))
-    with pytest.raises(yu.YouTubeError):
+    with pytest.raises(yu.YouTubeError) as exc1:
         yu.load_credentials(tok)
-    assert tok.exists()
+    assert not isinstance(exc1.value, yu.YouTubeLoginRequired) and tok.exists()
+
+    monkeypatch.setattr(Credentials, "refresh", lambda self, req: (_ for _ in ()).throw(ConnectionError("offline")))
+    with pytest.raises(yu.YouTubeError) as exc2:
+        yu.load_credentials(tok)
+    assert not isinstance(exc2.value, yu.YouTubeLoginRequired) and tok.exists()
+
+
+def test_check_login_and_upload_login_error_distinction(tmp_path, monkeypatch):
+    from src import youtube_upload as yu
+    called = []
+    monkeypatch.setattr(yu, "load_credentials", lambda: called.append(1))
+    YouTubeUploader(S).check_login()
+    assert called == [1]
+
+    class LoginFailUploader(YouTubeUploader):
+        def session(self):
+            raise YouTubeLoginRequired("토큰 없음")
+
+    v = tmp_path / "short.mp4"
+    v.write_bytes(b"mp4")
+    with pytest.raises(YouTubeNotSentError) as exc:
+        LoginFailUploader(S).upload(v, "t", "d", [])
+    assert is_login_required(exc.value) is True
+    assert isinstance(exc.value.__cause__, YouTubeLoginRequired)
+    assert is_login_required(YouTubeNotSentError("일반 오류")) is False
 
 
 def test_privacy_status_reads_status_and_missing():
@@ -239,3 +270,26 @@ def test_recent_videos_warns_when_videos_response_misses_playlist_ids(caplog):
         out = YouTubeUploader(S, session=SeqSess([ch, pl, vids])).recent_videos()
     assert [v["id"] for v in out] == ["VID1"]
     assert any("일부 영상이 빠짐" in rec.message and "VID_MISSING" in rec.message for rec in caplog.records)
+
+
+@pytest.mark.parametrize("code,login,kept", [("invalid_grant", True, False), ("invalid_client", True, True), ("server_error", False, True)])
+def test_refresh_error_hides_response_and_locks(monkeypatch, tmp_path, code, login, kept):
+    import json as _json
+    from google.auth.exceptions import RefreshError
+    from google.oauth2.credentials import Credentials
+    from src import youtube_upload as yu
+    path = tmp_path / "t.json"
+    path.write_text(_json.dumps({"token": "a", "refresh_token": "r", "client_id": "c", "client_secret": "s",
+                                 "expiry": "2020-01-01T00:00:00Z"}))
+    def refresh(self, req):
+        import fcntl, os
+        fd = os.open(path.with_suffix(".lock"), os.O_RDWR)
+        with pytest.raises(BlockingIOError):   # 갱신 중에는 재로그인 저장이 기다린다
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        os.close(fd)
+        raise RefreshError(f"{code}: x", {"token": "SECRET123"})
+    monkeypatch.setattr(Credentials, "refresh", refresh)
+    with pytest.raises(yu.YouTubeError) as info:
+        yu.load_credentials(path)
+    assert "SECRET123" not in str(info.value) and info.value.__cause__ is None
+    assert yu.is_login_required(info.value) is login and path.exists() is kept

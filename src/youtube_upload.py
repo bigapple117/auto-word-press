@@ -9,12 +9,15 @@
 """
 from __future__ import annotations
 
+import fcntl
 import json
 import logging
 import os
+import re
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 from src.config import ROOT
 
@@ -34,8 +37,23 @@ class YouTubeError(Exception):
     """업로드 실패(올라갔는지 불확실하거나 조회 오류)."""
 
 
+class YouTubeLoginRequired(YouTubeError):
+    """유튜브 로그인이 없거나 풀림(토큰 없음·invalid_grant) — 사람이 다시 로그인해야 함."""
+
+
 class YouTubeNotSentError(YouTubeError):
     """영상 본문 전송(PUT)을 시작하기 전에 난 실패 — 유튜브에 올라가지 않은 것이 확실함."""
+
+    def __init__(self, message: str = "", *, login_required: bool = False) -> None:
+        super().__init__(message)
+        self.login_required = login_required
+
+
+def is_login_required(exc: BaseException) -> bool:
+    """YouTubeLoginRequired 직접 발생 또는 YouTubeNotSentError로 감싼 로그인 오류인지."""
+    return (isinstance(exc, YouTubeLoginRequired)
+            or isinstance(exc.__cause__, YouTubeLoginRequired)
+            or bool(getattr(exc, "login_required", False)))
 
 
 @dataclass(frozen=True)
@@ -45,9 +63,29 @@ class UploadSettings:
     privacy: str = "public"
 
 
+# 다시 로그인하거나 설정을 고쳐야만 풀리는 오류(잠시 뒤 재시도로는 안 풀림)
+_LOGIN_ERROR = re.compile(r"\b(invalid_grant|invalid_client|deleted_client|disabled_client|unauthorized_client|invalid_scope)\b")
+
+
+@contextmanager
+def _token_lock(path: Path) -> Iterator[None]:
+    """토큰 갱신과 재로그인 저장이 겹쳐 새 토큰을 지우거나 덮어쓰지 않게 파일로 잠근다(다른 프로세스 포함)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(path.with_suffix(".lock"), os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
 def save_token(creds: Any, path: Path = TOKEN_FILE) -> None:
     """허락 결과를 권한 600 파일로 저장한다(다른 계정이 못 읽게, 만들 때부터 600)."""
-    path.parent.mkdir(parents=True, exist_ok=True)
+    with _token_lock(path):
+        _write_token(creds, path)
+
+
+def _write_token(creds: Any, path: Path) -> None:
     tmp = path.with_suffix(".tmp")
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w") as f:
@@ -56,23 +94,36 @@ def save_token(creds: Any, path: Path = TOKEN_FILE) -> None:
 
 
 def load_credentials(path: Path = TOKEN_FILE) -> Any:
-    """저장된 허락을 읽고, 만료됐으면 새로 받아 저장한다. 허락이 취소됐으면 YouTubeError."""
+    """저장된 허락을 읽고, 만료됐으면 새로 받아 저장한다. 토큰 없음·허락 취소·설정 오류면 YouTubeLoginRequired.
+    구글 오류 원문에는 응답 내용이 섞일 수 있어 기록·알림에는 오류 코드만 남긴다(from None)."""
+    with _token_lock(path):
+        return _load_credentials(path)
+
+
+def _load_credentials(path: Path) -> Any:
     from google.auth.exceptions import RefreshError
     from google.auth.transport.requests import Request
     from google.oauth2.credentials import Credentials
 
     if not path.exists():
-        raise YouTubeError("유튜브 로그인이 아직 안 됨(scripts/youtube_auth.py)")
+        raise YouTubeLoginRequired("유튜브 로그인이 아직 안 됨(scripts/youtube_auth.py)")
     creds = Credentials.from_authorized_user_file(str(path), SCOPES)
     if not creds.valid:
         try:
             creds.refresh(Request())
         except RefreshError as exc:   # 허락 취소·비밀번호 변경 등 → 다시 로그인 필요
-            if "invalid_grant" in str(exc):
+            found = _LOGIN_ERROR.search(str(exc))
+            code = found.group(1) if found else ""
+            if code == "invalid_grant":
                 # 허락이 취소된 권한 정보는 바로 지운다(개인정보처리방침 7항: 철회 후 7일 안 삭제 약속)
                 path.unlink(missing_ok=True)
-            raise YouTubeError("유튜브 로그인이 풀림(다시 허락 필요)") from exc
-        save_token(creds, path)
+                raise YouTubeLoginRequired("유튜브 로그인이 풀림(다시 허락 필요)") from None
+            if code:
+                raise YouTubeLoginRequired(f"유튜브 로그인 설정 오류({code})") from None
+            raise YouTubeError("유튜브 토큰 갱신 실패(구글 서버 오류)") from None
+        except Exception as exc:  # noqa: BLE001 - 네트워크 등 일시 오류
+            raise YouTubeError(f"유튜브 토큰 갱신 연결 오류: {exc.__class__.__name__}") from None
+        _write_token(creds, path)
     return creds
 
 
@@ -126,6 +177,11 @@ class YouTubeUploader:
             return AuthorizedSession(load_credentials())
         return self._session
 
+    def check_login(self) -> None:
+        """자격 증명 읽기·갱신만 확인한다(업로드 없음). 토큰 없음·invalid_grant면 YouTubeLoginRequired."""
+        if self._session is None:
+            load_credentials()
+
     def upload(self, video: Path, title: str, description: str, hashtags: list[str]) -> str:
         """영상을 올리고 영상 ID를 돌려준다.
         PUT 시작 전 실패(로그인·파일 읽기·시작 요청·Location 없음)는 YouTubeNotSentError,
@@ -134,6 +190,8 @@ class YouTubeUploader:
             sess = self.session()
         except YouTubeNotSentError:
             raise
+        except YouTubeLoginRequired as exc:
+            raise YouTubeNotSentError(str(exc), login_required=True) from exc
         except YouTubeError as exc:
             raise YouTubeNotSentError(str(exc)) from exc
         except Exception as exc:  # noqa: BLE001 - 인증·세션 준비 실패
