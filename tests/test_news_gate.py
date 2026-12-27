@@ -25,7 +25,7 @@ def cp(sources=None, warnings=(), **o):
             "content": {"content": {"title": "제목"}, "sources": sources, "warnings": list(warnings)}}
 
 
-def checker(verdict=Verdict(exists=True, open_now=True, reason="공식 공고 확인"), allowed=True, codex_fail=False,
+def checker(verdict=Verdict(exists=True, open_now=True, needs_update=False, reason="공식 공고 확인"), allowed=True, codex_fail=False,
             gemini_fail=False):
     calls = []
 
@@ -115,8 +115,10 @@ def test_both_ai_fail_goes_manual(conn):
 
 
 @pytest.mark.parametrize("verdict, reason", [
-    (Verdict(exists=False, open_now=False, reason="민간 상품"), "실제 운영 제도인지"),
-    (Verdict(exists=True, open_now=False, reason="10월 마감"), "지금 신청 가능한지"),
+    (Verdict(exists=False, open_now=False, needs_update=False, reason="민간 상품"), "실제 운영 제도인지"),
+    (Verdict(exists=True, open_now=False, needs_update=False, reason="10월 마감"), "지금 신청 가능한지"),
+    (Verdict(exists=True, open_now=True, needs_update=True, update_note="1월 1일부터 금액 변경", reason="운영 중"),
+     "글 내용 갱신 필요 - 1월 1일부터 금액 변경"),
 ])
 def test_ai_says_no(conn, verdict, reason):
     gate = news_gate.evaluate(conn, "주제", cp(), checker(verdict)[0], NOW)
@@ -125,8 +127,10 @@ def test_ai_says_no(conn, verdict, reason):
 
 
 def test_parse_finds_json_in_text():
-    v = news_gate._parse('설명\n{"exists": true, "open_now": false, "reason": "마감"}\n끝')
+    v = news_gate._parse('설명\n{"exists": true, "open_now": false, "needs_update": false, "reason": "마감"}\n끝')
     assert v.exists and not v.open_now
+    with pytest.raises(ValueError):                 # 갱신 여부를 답하지 않으면 통과시키지 않는다
+        news_gate._parse('{"exists": true, "open_now": true, "reason": "운영 중"}')
     with pytest.raises(ValueError):
         news_gate._parse("JSON 없음")
 
@@ -204,8 +208,8 @@ def test_official_discovered_origin_goes_through_news_gate_with_official_prompt(
     job_cp = {**cp(), "topic_origin": o}
     assert news_gate.hold({"checkpoint": job_cp}, NOW) is True
     seen_prompts = []
-    ch = Checker(lambda: True, lambda p: (seen_prompts.append(p), Verdict(exists=True, open_now=True, reason="확인"))[1],
-                 lambda p: Verdict(exists=True, open_now=True, reason="확인"))
+    ch = Checker(lambda: True, lambda p: (seen_prompts.append(p), Verdict(exists=True, open_now=True, needs_update=False, reason="확인"))[1],
+                 lambda p: Verdict(exists=True, open_now=True, needs_update=False, reason="확인"))
     gate = news_gate.evaluate(conn, "서울시 청년이사지원 신청 방법", job_cp, ch, NOW)
     assert gate["ok"] is True
     assert "공식 사이트에서 찾은 제도" in seen_prompts[0]
@@ -267,7 +271,7 @@ def test_late_recheck_is_dropped_when_job_redrafted(env):  # noqa: F811
 
     def codex(prompt):                              # AI 확인 도중 사람이 다시 만들기(승인 요청이 지워짐)
         db.clear_checkpoint(conn, news, ("draft", "approval", "news_gate"))
-        return Verdict(exists=True, open_now=True, reason="확인")
+        return Verdict(exists=True, open_now=True, needs_update=False, reason="확인")
     orch.news_checker = Checker(lambda: True, codex, codex)
     job = db.get_job(conn, news)
     content = job["checkpoint"]["content"]
@@ -289,3 +293,29 @@ def test_morning_rechecks_at_most_two_news_jobs(env, tmp_path, monkeypatch):  # 
     assert g.run_if_due(datetime(2026, 11, 24, 8, 0, tzinfo=KST)) == "사실 확인 보류 글만 있음"
     assert seen == ids[:2]
     assert all(db.get_job(conn, i)["status"] == "awaiting_approval" for i in ids)
+
+
+def test_morning_checks_passed_job_before_blocked_ones_and_notifies_new_block(env, tmp_path):  # noqa: F811
+    orch, svc, conn, _ = env
+    ids = [db.create_job(conn, f"뉴스 {i}", checkpoint={"topic_origin": origin(name=f"제도 {i}")}) for i in range(4)]
+    for i, ok in zip(ids, (False, False, True, True)):
+        orch.run_once()
+        content = db.get_job(conn, i)["checkpoint"]["content"]
+        content["sources"] = cp()["content"]["sources"]
+        db.save_checkpoint(conn, i, "content", content)
+        db.save_checkpoint(conn, i, "news_gate", {"ok": ok, "at": "2026-11-20T00:00:00+00:00"})
+    old = Verdict(exists=True, open_now=True, needs_update=True, update_note="금액 변경", reason="운영 중")
+    good = Verdict(exists=True, open_now=True, needs_update=False, reason="운영 중")
+    seen, texts = [], []
+
+    def codex(prompt):
+        seen.append(prompt)
+        return old if len(seen) == 1 else good
+    orch.news_checker = Checker(lambda: True, codex, codex)
+    orch._notify = texts.append
+    g = DailyGuard(orch, tmp_path / "daily_guard.json")
+    # 막혀 있던 앞의 두 글이 아니라 통과했던 세 번째·네 번째 글을 확인한다
+    assert g.run_if_due(datetime(2026, 11, 24, 8, 0, tzinfo=KST)) == f"자동 발행: 작업 {ids[3]}번"
+    assert db.get_job(conn, ids[2])["status"] == "awaiting_approval" and len(seen) == 2
+    held = [t for t in texts if "[자동 발행 보류]" in t]
+    assert len(held) == 1 and f"작업 {ids[2]}번" in held[0] and "금액 변경" in held[0]

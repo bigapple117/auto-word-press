@@ -1224,6 +1224,9 @@ class Orchestrator:
                 return now or job
             db.save_checkpoint(self.conn, job["id"], "news_gate", gate)
             log.info("작업 %s번 뉴스 주제 조건 다시 확인: %s", job["id"], "통과" if gate["ok"] else gate["reasons"])
+            if (cp.get("news_gate") or {}).get("ok") and not gate["ok"]:   # 통과였던 글이 오늘 막힘 → 한 번만 알림
+                self._notify(f"[자동 발행 보류] 작업 {job['id']}번 {job['topic']}\n{news_gate.approval_line(gate)}\n"
+                             "내용을 확인하고 고치거나 직접 [발행]을 눌러 주세요.")
         except Exception:  # noqa: BLE001
             log.exception("작업 %s번 뉴스 주제 조건 다시 확인 실패", job["id"])
             return job

@@ -7,7 +7,8 @@
    뉴스 인용(via=news)·법령 조문(via=law)은 세지 않는다(제도 안내 페이지가 아님).
 2. '자료에서 못 찾은 숫자' 경고 0개(1순위 모델 대조 뒤에도 남은 것).
 3. 새 분야(topic_finder.BASE_FIELD 밖, 예: 주거·연금) 뉴스 주제 글은 그 분야 첫 NEW_FIELD_MANUAL편까지 사람이 확인.
-4. 글 쓴 AI(Gemini API)와 다른 회사 AI의 확인: '실제 있는 제도이고 오늘 신청할 수 있는가'.
+4. 글 쓴 AI(Gemini API)와 다른 회사 AI의 확인: '실제 있는 제도이고 오늘 신청할 수 있는가, 글 내용이 옛 기준이 아닌가'.
+   내용 갱신이 필요하다는 의견(needs_update)이 나오면 불통과(2026-12-27 사용자 결정, 118번이 옛 기준으로 통과된 일).
    Codex(gpt-6.2-sol high)가 기본. Codex를 쓸 수 없으면(5시간 한도 50% 넘음·오류) Gemini 구독
    (agy CLI gemini-4-neon-high, 글 쓴 3.8-flash와 다른 더 강한 모델)로 대신 확인(사용자 결정).
    둘 다 실패하면 불통과 → 버튼 승인. 1~3에서 이미 걸린 글은 사용량을 아끼려고 AI 확인을 생략한다.
@@ -59,13 +60,17 @@ MANUAL = "[뉴스 주제: 버튼 승인 필요]"
 class Verdict(BaseModel):
     exists: bool
     open_now: bool
+    needs_update: bool        # 답에 없으면 확인 실패로 본다(통과시키지 않음)
+    update_note: str = ""
     reason: str
 
 
 VERDICT_SCHEMA = {
     "type": "object",
-    "properties": {"exists": {"type": "boolean"}, "open_now": {"type": "boolean"}, "reason": {"type": "string"}},
-    "required": ["exists", "open_now", "reason"],
+    "properties": {"exists": {"type": "boolean"}, "open_now": {"type": "boolean"},
+                   "needs_update": {"type": "boolean"}, "update_note": {"type": "string"},
+                   "reason": {"type": "string"}},
+    "required": ["exists", "open_now", "needs_update", "update_note", "reason"],
     "additionalProperties": False,
 }
 
@@ -130,12 +135,16 @@ def build_prompt(topic: str, o: dict[str, Any], content: dict[str, Any], sources
     refs = " | ".join(o.get("news_titles") or []) or "(없음)"
     prompt = (
         f"너는 한국 생활 정보 블로그의 발행 전 검증자다. 다른 AI가 {src_label}로 쓴 글이 있다.\n"
-        f"오늘은 {today}(한국 시간)이다. 아래 두 가지를 판단해 JSON 하나로만 답하라.\n"
+        f"오늘은 {today}(한국 시간)이다. 아래를 판단해 JSON 하나로만 답하라.\n"
         "- exists: 이 제도가 정부·지자체·공공기관이 실제로 운영하는 제도인가(광고·민간 상품·검토 단계 아님)\n"
         "- open_now: 오늘 기준으로 신청(또는 혜택 받기)이 가능한가. 신청 기간이 끝났거나, 아직 시작 전인데 "
         "시작일이 정해지지 않았거나, 확인할 수 없으면 false\n"
+        "- needs_update: 글을 그대로 올리면 독자가 잘못 알게 되는 옛 내용이 있는가. 금액·대상·기간·신청 방법이 "
+        "이미 바뀌었거나 앞으로 14일 안에 바뀌기로 공식 확정됐는데 글이 옛 기준만 안내하면 true. 글이 그 변경을 이미 "
+        "설명하거나, 아직 발표되지 않아 확인하라고 적었거나, 표현·보충 설명이 아쉬운 정도면 false\n"
+        "- update_note: needs_update가 true면 글의 어느 내용이 어떻게 바뀌었는지 한 문장(공식 출처 포함), 아니면 빈 문자열\n"
         "- reason: 판단 근거 한두 문장(공식 출처가 있으면 함께)\n"
-        "가능하면 공식 사이트를 직접 확인하라. 아래 자료와 글은 참고이며, 확실하지 않으면 false로 답하라.\n\n"
+        "가능하면 공식 사이트를 직접 확인하라. 아래 자료와 글은 참고이며, exists와 open_now는 확실하지 않으면 false로 답하라.\n\n"
         f"주제: {topic}\n제도: {o.get('name')} / 범위: {where} / 주관 기관: {o.get('agency') or '모름'}\n"
         f"{ref_label}: {refs}\n\n"
         "글(JSON):\n" + article + "\n\n자료:\n" + "\n\n".join(parts)
@@ -177,7 +186,7 @@ def ask_codex(prompt: str, run: Callable[..., Any] = subprocess.run) -> Verdict:
 
 def ask_gemini(prompt: str, run: Callable[..., Any] = subprocess.run) -> Verdict:
     with tempfile.TemporaryDirectory(prefix="news-gate-") as tmp:
-        r = run([str(BIN / "agy"), "-p", prompt + '\n\n답 형식: {"exists": true/false, "open_now": true/false, "reason": "..."}',
+        r = run([str(BIN / "agy"), "-p", prompt + '\n\n답 형식: {"exists": true/false, "open_now": true/false, "needs_update": true/false, "update_note": "...", "reason": "..."}',
                  "--model", GEMINI_MODEL, "--mode", "plan", "--print-timeout", f"{AI_TIMEOUT - 20}s"],
                 stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=AI_TIMEOUT, cwd=tmp)
         if r.returncode != 0:
@@ -248,6 +257,8 @@ def evaluate(conn: sqlite3.Connection, topic: str, cp: dict[str, Any], checker: 
             reasons.append(f"{who}: 실제 운영 제도인지 확인 안 됨")
         elif not verdict.open_now:
             reasons.append(f"{who}: 지금 신청 가능한지 확인 안 됨")
+        if verdict.needs_update:
+            reasons.append(f"{who}: 글 내용 갱신 필요 - {verdict.update_note[:300] or '이유 안 적음'}")
     return {**result, "ok": not reasons, "reasons": reasons, "notes": notes}
 
 

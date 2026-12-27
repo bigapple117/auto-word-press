@@ -162,6 +162,9 @@ class DailyGuard:
         waiting = [j for j in self.orch.awaiting_jobs() if j["id"] not in rejected and not refresh.is_refresh(j)]
         held = [j["id"] for j in waiting if _manual_publish(j) or fact_hold(j)]   # 뉴스 조건은 아래에서 재확인
         jobs = [j for j in waiting if j["id"] not in held]
+        # 지난 확인에서 막힌 글은 뒤로(재확인 횟수를 먼저 써서 정상 글이 못 나가는 일을 막음). 그 안에서는 오래된 순
+        jobs.sort(key=lambda j: news_gate.origin(j) is not None
+                  and ((j.get("checkpoint") or {}).get("news_gate") or {}).get("ok") is False)
         if not jobs:
             if rejected:
                 self.orch._notify("[아침 자동 발행] 자동 발행에 실패했습니다. 위 안내를 확인하고 직접 [발행]을 눌러 주세요.")
