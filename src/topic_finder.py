@@ -33,7 +33,7 @@ from urllib.parse import urlparse
 from pydantic import BaseModel, Field
 
 from src.config import ROOT
-from src.source_finder import NaverSearch, SearchError, SearchHit, official_candidates
+from src.source_finder import OFFICIAL_HOSTS, NaverSearch, SearchError, SearchHit, is_local, official_candidates
 
 log = logging.getLogger(__name__)
 
@@ -112,7 +112,37 @@ MIN_CHANGE_NEWS = 2
 # 지역 사업 기사(같은 이름의 지자체 사업은 전국 제도 변경 근거가 아님)
 REGIONS = ("서울", "부산", "대구", "인천", "광주", "대전", "울산", "세종", "경기", "강원", "충북", "충남",
            "전북", "전남", "경북", "경남", "제주")
-_LOCAL_HEAD = re.compile(r"^\s*[\[(]?[가-힣]{1,8}(시|군|구|도)(청)?[\],)·\s]")
+_PROVINCE_LONG = ("충청북", "충청남", "전라북", "전라남", "경상북", "경상남")
+_LOCAL_HEAD = re.compile(r"^\s*[\[(]?([가-힣]{1,8}(?:시|군|구|도))(?:청)?[\],)·\s]")
+_ADMIN_SUFFIX = r"(?:특별자치시|특별자치도|특별시|광역시|시|군|구|도)"
+_REGION_WORD = re.compile(
+    r"(?:^|[\s\[(,·])([가-힣]{2,6}(?:특별시|광역시|특별자치시|특별자치도|시|군|구))(?:청)?(?:에서|에|의)?(?=[\s\]),·]|$)"
+)
+_METRO_WORD = re.compile(
+    rf"(?:^|[\s\[(,·])((?:{'|'.join((*_PROVINCE_LONG, *REGIONS))})(?:{_ADMIN_SUFFIX})?)(?:청)?(?:에서|에|의)?(?=[\s\]),·]|$)"
+)
+_NON_REGION_SUFFIXES = (
+    "도시", "일시", "한시", "수시", "상시", "임시", "즉시", "동시", "출시", "실시", "개시", "공시", "고시", "당시",
+    "신청시", "발급시", "사용시", "이용시", "지급시", "접수시", "변경시", "가입시", "방문시", "조회시", "결제시", "구매시",
+    "필요시", "해당시",
+    "가구", "청구", "요구", "인구", "지구", "창구", "기구", "연구", "식구",
+    "제도", "한도", "연도", "년도", "중도", "용도", "정도", "별도", "시도", "양도", "보도", "철도", "수도",
+)
+# 중앙부처·청 및 전국 단위 공공 서비스 .go.kr 도메인(시·도청 및 시·군·구청 누리집과 구분)
+CENTRAL_GO_HOSTS = frozenset({
+    "moef.go.kr", "moe.go.kr", "msit.go.kr", "mofa.go.kr", "unikorea.go.kr", "moj.go.kr",
+    "mnd.go.kr", "mois.go.kr", "mpva.go.kr", "mcst.go.kr", "mafra.go.kr", "motie.go.kr",
+    "mohw.go.kr", "me.go.kr", "moel.go.kr", "mogef.go.kr", "molit.go.kr", "mof.go.kr",
+    "mss.go.kr", "opm.go.kr", "mfds.go.kr", "ftc.go.kr", "fsc.go.kr", "acrc.go.kr",
+    "nts.go.kr", "kostat.go.kr", "rda.go.kr", "forest.go.kr",
+    "bokjiro.go.kr", "foodvoucher.go.kr", "hometax.go.kr", "wetax.go.kr",
+    "work24.go.kr", "work.go.kr", "ei.go.kr", "hrd.go.kr",
+    "youthcenter.go.kr", "myhome.go.kr", "childcare.go.kr", "idolbom.go.kr",
+    "ilovegohyang.go.kr", "socialservice.go.kr", "voucher.go.kr",
+    "agrix.go.kr", "bizinfo.go.kr", "k-startup.go.kr",
+    "law.go.kr", "easylaw.go.kr", "epeople.go.kr", "data.go.kr", "1365.go.kr",
+})
+_NATIONAL_HOSTS = OFFICIAL_HOSTS | CENTRAL_GO_HOSTS
 
 
 # 뉴스 주제 범위(2026-11-23 사용자 결정): 단계적으로 넓힌다. 1단계 = 기존(복지 지원금·세금·절약) + 주거·연금.
@@ -137,7 +167,63 @@ def region_core(region: str) -> str:
 
 def is_local_news(title: str) -> bool:
     t = title.strip()
-    return bool(_LOCAL_HEAD.match(t)) or any(t.startswith(r) for r in REGIONS)
+    m = _LOCAL_HEAD.match(t)
+    if m and not m.group(1).endswith(_NON_REGION_SUFFIXES):
+        return True
+    return any(t.startswith(r) for r in REGIONS)
+
+
+def is_national_official(url: str) -> bool:
+    """중앙정부·전국 단위 공식 사이트인지(시·도청 및 시·군·구청 누리집 제외)."""
+    if is_local(url):
+        return False
+    host = (urlparse(url).hostname or "").lower().removeprefix("www.")
+    if not host:
+        return False
+    return any(host == h or host.endswith("." + h) for h in _NATIONAL_HOSTS)
+
+
+def _region_prefixes(region: str) -> list[str]:
+    """'서울특별시'→['서울특별시','서울시','서울'], '양산시'→['양산시','양산']."""
+    r = (region or "").strip()
+    if not r:
+        return []
+    core = region_core(r)
+    forms = [r]
+    if r.endswith(("특별시", "광역시", "특별자치시")):
+        forms.append(f"{core}시")
+    elif r.endswith("특별자치도"):
+        forms.append(f"{core}도")
+    if core != r:
+        forms.append(core)
+    return list(dict.fromkeys(forms))
+
+
+def _strip_region_prefix(text: str, region: str) -> str:
+    """앞에 붙은 해당 region 지역명만 뗀다(접미사 유무 양방향, '서울사랑상품권'처럼 붙어 쓴 일부는 유지)."""
+    t = (text or "").strip()
+    for p in _region_prefixes(region):
+        allow_suffix = p in REGIONS or len(p) == 2 or not _REGION_TAIL.search(p)
+        suffix = f"(?:{_ADMIN_SUFFIX}청?)?" if allow_suffix else "(?:청)?"
+        m = re.match(rf"^{re.escape(p)}{suffix}(?:$|[\s·ㆍ\-_/:]+(.*)$)", t)
+        if m:
+            return (m.group(1) or "").strip()
+    return t
+
+
+def _title_regions(title: str) -> list[str]:
+    """제목에 나온 시·군·구·도 지역명을 뽑는다(예: '[양산시 소식] …' → ['양산시'])."""
+    t = (title or "").strip()
+    found: list[str] = []
+    m = _LOCAL_HEAD.match(t)
+    if m and not m.group(1).endswith(_NON_REGION_SUFFIXES):
+        found.append(m.group(1))
+    for pat in (_METRO_WORD, _REGION_WORD):
+        for m in pat.finditer(t):
+            tok = m.group(1)
+            if not tok.endswith(_NON_REGION_SUFFIXES):
+                found.append(tok)
+    return list(dict.fromkeys(found))
 
 Kind = Literal["new", "new_year", "update"]
 KIND_KO = {"new": "새 주제", "new_year": "새 연도 글", "update": "기존 글 고치기"}
@@ -165,6 +251,8 @@ class Seed:
     group: str = ""                   # 지역을 뺀 제도 종류 이름(지역별 비교 묶기용)
     compare_with: tuple[str, ...] = ()   # 같은 종류의 다른 지역 제도·글 → 지역별 비교 글 후보(자동 등록 안 함)
     discovered_from: str = ""         # 새 제도 발굴 출처("news" | "official", 기본 목록은 빈 문자열)
+    national_from_local: bool = False # 지역 소식에서 전국 제도로 판별·승격됨(assess에서 중앙 공식 확인)
+    source_regions: tuple[str, ...] = ()  # 전국으로 바꿀 때 떼어낸 원래 지역명(phrase 지역명 검사 보조)
 
     @property
     def is_regional(self) -> bool:
@@ -383,6 +471,14 @@ class Discovered(BaseModel):
     duplicate_of: str = Field(description="'이미 쓴 글 주제' 중 같은 제도를 다룬 주제가 있으면 그 문장 그대로, 없으면 빈 문자열")
     similar_existing: str = Field(
         description="광역·시군구 제도일 때, '이미 쓴 글 주제' 중 다른 지역의 같은 종류 제도 주제가 있으면 그 문장 그대로, 없으면 빈 문자열")
+    national_scheme: bool = Field(
+        default=False,
+        description=(
+            "광역·시군구 소식에 나왔더라도 중앙정부가 정한 같은 전국 제도를 여러 지역이 접수만 하는 경우 true"
+            "(예: 농식품바우처, 평생교육이용권, 기초연금). 지자체가 자체 예산·조례로 만든 제도나 "
+            "지역마다 금액·대상이 다른 제도는 false. 확실하지 않으면 false"
+        ),
+    )
 
 
 class DiscoveredList(BaseModel):
@@ -431,6 +527,10 @@ def build_discover_prompt(
         "- 공식 사이트 제목에는 오래된 공고가 섞여 있을 수 있다. 지난 연도 사업이나 마감된 공고는 빼라.\n"
         "- name은 제목에 나온 표기 그대로, ids는 그 제도가 나온 제목 번호.\n"
         "- 광역·시군구 제도는 region에 제목에 나온 지역명을 적어라.\n"
+        "- 지자체 소식에 나왔더라도 중앙정부가 정한 같은 전국 제도를 여러 지역이 접수만 하는 경우"
+        "(예: 농식품바우처, 평생교육이용권, 기초연금)는 national_scheme=true로 두고 "
+        "scope=전국, region은 빈칸, name에 지역명을 넣지 마라. "
+        "지자체 자체 예산·조례 제도나 지역마다 금액·대상이 다르면 false, 확실하지 않으면 false.\n"
         "- '이미 쓴 글 주제'와 같은 제도면 duplicate_of에, 다른 지역의 같은 종류 제도면 similar_existing에 "
         "그 주제 문장을 그대로 옮겨 적어라.\n\n"
         f"이미 아는 제도: {', '.join(known)}\n\n이미 쓴 글 주제:\n{done}\n\n{sections}"
@@ -442,13 +542,17 @@ def build_phrase_prompt(items: Sequence[Candidate]) -> str:
     for c in items:
         ref_label = "참고 공식 제목" if c.seed.discovered_from == "official" else "참고 뉴스"
         extra = f" / {ref_label}: {' | '.join(c.news_titles[:3])}" if c.news_titles else ""
-        rows.append(f"- key={c.key} / 제도={c.seed.name} / 기준 연도={c.year} / 종류={KIND_KO[c.kind]} / "
-                    f"분야={c.seed.category} / 이유={', '.join(c.reasons) or '-'}{extra}")
+        scope_label = "지역별 비교" if c.seed.compare_with else (
+            f"{c.seed.scope}({c.seed.region})" if c.seed.is_regional else "전국"
+        )
+        rows.append(f"- key={c.key} / 제도={c.seed.name} / 범위={scope_label} / 기준 연도={c.year} / "
+                    f"종류={KIND_KO[c.kind]} / 분야={c.seed.category} / 이유={', '.join(c.reasons) or '-'}{extra}")
     return (
         "각 항목마다 블로그 글 주제 문장을 하나씩 만들어라.\n"
         "- 15~40자. 제도 이름을 그대로 넣고, 독자가 궁금한 것(대상·금액·신청 방법·기한·계산법 중 1~2개)을 붙인다.\n"
         "- 예: '고향사랑기부제 연말 세액공제 한도와 답례품 받는 방법', '2026년 자녀장려금 신청 자격과 지급액'\n"
         "- 연도는 꼭 필요할 때만 넣고, 넣는다면 기준 연도만. 신청이 다음 해에 열리는 제도에는 연도를 넣지 않는다.\n"
+        "- 범위=전국인 제도는 참고 제목에 시·도·군·구 지역명이 나와도 주제 문장에 지역명을 넣지 않는다.\n"
         "- 그 밖의 숫자·금액·날짜는 넣지 않는다.\n"
         "- key는 그대로 돌려준다.\n\n" + "\n".join(rows)
     )
@@ -465,6 +569,29 @@ def fallback_topic(c: Candidate) -> str:
     return f"{prefix}{c.seed.name} 신청 자격과 받는 방법"
 
 
+def _needs_national_check(seed: Seed) -> bool:
+    """지역 소식에서 전국 제도로 판별·승격됐거나 근거 제목이 모두 지역 소식인 전국 후보."""
+    if not seed.discovered or seed.is_regional:
+        return False
+    return seed.national_from_local or (bool(seed.news_titles) and all(is_local_news(t) for t in seed.news_titles))
+
+
+def _has_unwanted_region(text: str, c: Candidate) -> bool:
+    """전국으로 바꾼 주제 문장에 참고 지역명이 다시 섞여 들어왔는지 본다."""
+    if c.seed.is_regional:
+        return False
+    all_evidence = (*c.seed.news_titles, *c.news_titles)
+    if not (c.seed.national_from_local or any(is_local_news(t) for t in all_evidence)):
+        return False
+    without_year = re.sub(r"^\s*20\d\d년\s*", "", text)
+    if any(tok not in c.seed.name for tok in _title_regions(without_year)):
+        return True
+    tokens: list[str] = [*REGIONS, *_PROVINCE_LONG]
+    for r in (*c.seed.source_regions, *(x for t in all_evidence for x in _title_regions(t))):
+        tokens.extend(_region_prefixes(r))
+    return any(tok and tok not in c.seed.name and tok in text for tok in dict.fromkeys(tokens))
+
+
 def valid_topic(text: str, c: Candidate) -> bool:
     t = (text or "").strip()
     if not 12 <= len(t) <= 45:
@@ -473,6 +600,8 @@ def valid_topic(text: str, c: Candidate) -> bool:
         return False
     if c.seed.is_regional and not c.seed.compare_with and region_core(c.seed.region) not in t:
         return False                                   # 지역 제도는 제목에 지역명(사용자 결정)
+    if _has_unwanted_region(t, c):
+        return False                                   # 전국으로 바꾼 주제는 지역명 제외
     numbers = re.findall(r"\d+", t)
     return all(n == str(c.year) for n in numbers)
 
@@ -497,10 +626,29 @@ def validate_discovered(
             drops.setdefault(reason, []).append(label)
 
     for d in items:
-        name, query = d.name.strip(), d.query.strip()
-        label = name or "(이름없음)"
-        region = d.region.strip() if d.scope != "전국" else ""
+        orig_name = d.name.strip()
+        name, query = orig_name, d.query.strip()
+        raw_region = d.region.strip()
+        promoted = bool(d.national_scheme)
+        scope = "전국" if promoted else d.scope
         ref_pairs = [(i, all_titles[i]) for i in d.ids if 0 <= i < len(all_titles)]
+        strip_regions: list[str] = []
+        source_regions: list[str] = []
+        if promoted:
+            if raw_region:
+                strip_regions.append(raw_region)
+                source_regions.append(raw_region)
+            strip_regions.extend(r for _i, t in ref_pairs for r in _title_regions(t))
+        elif scope == "전국" and ref_pairs and all(is_local_news(t) for _i, t in ref_pairs):
+            strip_regions.extend(r for _i, t in ref_pairs for r in _title_regions(t))
+        for r in dict.fromkeys(strip_regions):
+            new_name = _strip_region_prefix(name, r)
+            new_query = _strip_region_prefix(query, r)
+            if new_name != name or new_query != query:
+                name, query = new_name, new_query
+                source_regions.append(r)
+        label = name or orig_name or "(이름없음)"
+        region = "" if scope == "전국" else raw_region
         if not name or not query or len(query) > 20 or len(name) > 30:
             drop("형식", label)
             continue
@@ -517,7 +665,7 @@ def validate_discovered(
         if not matched:
             drop("제목없음", name)
             continue                                   # 제목에 없는 제도명(지어냄)
-        if d.scope != "전국":
+        if scope != "전국":
             if not region:
                 drop("지역없음", name)
                 continue
@@ -535,10 +683,10 @@ def validate_discovered(
         if len(out) >= MAX_DISCOVERED:
             drop("상한", name)
             continue
-        group = (d.group or "").strip() if d.scope != "전국" else ""
-        if d.scope != "전국" and (not group or len(group) > 25):
+        group = (d.group or "").strip() if scope != "전국" else ""
+        if scope != "전국" and (not group or len(group) > 25):
             group = name
-        similar = (d.similar_existing or "").strip() if d.scope != "전국" else ""
+        similar = (d.similar_existing or "").strip() if scope != "전국" else ""
         news_matched = [t for i, t in matched if i < news_count]
         if news_matched:
             discovered_from = "news"
@@ -547,9 +695,11 @@ def validate_discovered(
             discovered_from = "official"
             evidence = tuple(dict.fromkeys(t for _i, t in matched))[:3]
         out.append(Seed(name, query, (), d.category, (), discovered=True, news_titles=evidence,
-                        scope=d.scope, region=region, field=d.field, agency=d.agency.strip()[:40],
+                        scope=scope, region=region, field=d.field, agency=d.agency.strip()[:40],
                         group=group, compare_with=(similar,) if similar else (),
-                        discovered_from=discovered_from))
+                        discovered_from=discovered_from,
+                        national_from_local=promoted,
+                        source_regions=tuple(dict.fromkeys(source_regions))))
     return _group_regional(out)
 
 
@@ -835,6 +985,13 @@ def assess(seed: Seed, written: Sequence[Written], search: NaverSearch, today: d
             if hits is None:
                 return False
             fresh = [h for h in _official(hits) if str(next_year) in h.title and seed.matches(h.title)]
+            if fresh and _needs_national_check(seed):
+                national = [h for h in fresh if is_national_official(h.url)]
+                if not national:
+                    if drops is not None:
+                        drops.setdefault("전국확인안됨", []).append(seed.name)
+                    return None
+                fresh = national + [h for h in fresh if h not in national]
             if fresh:
                 c = Candidate(seed, "new_year", next_year, [h.url for h in fresh[:5]], written=latest)
                 c.reasons.append(f"공식 자료에 {next_year}년 내용이 올라옴({latest.year}년 글 있음)")
@@ -861,7 +1018,14 @@ def assess(seed: Seed, written: Sequence[Written], search: NaverSearch, today: d
     if hits is None:
         return False
     official = _official(hits)
-    if not official:
+    if _needs_national_check(seed):
+        national = [h for h in official if is_national_official(h.url)]
+        if not national:
+            if drops is not None:
+                drops.setdefault("전국확인안됨", []).append(seed.name)
+            return None
+        official = national + [h for h in official if h not in national]
+    elif not official:
         if drops is not None:
             drops.setdefault("공식근거없음", []).append(seed.name)
         return None                                    # 공식 근거 없음

@@ -636,3 +636,274 @@ def test_discovery_time_cap_leaves_budget_for_base_seeds_and_logs_skipped(caplog
     info = [r.message for r in caplog.records if r.levelname == "INFO" and "주제 찾기 요약:" in r.message][0]
     assert "탐색생략 20건" in info
     assert "탐색생략 20" in result.summary
+
+
+def test_discovered_national_scheme_default_and_gemini_schema_compat():
+    from google.genai import _transformers, types
+    from src.topic_finder import build_discover_prompt
+    item = dsc([0], "농식품바우처")
+    assert item.national_scheme is False
+    cfg = types.GenerateContentConfig(response_mime_type="application/json", response_schema=DiscoveredList)
+    schema = _transformers.t_schema(None, cfg.response_schema)
+    assert "national_scheme" in schema.properties["items"].items.properties
+    prompt = build_discover_prompt(["[양산시 소식] 농식품 바우처 지원"], ["기초연금"])
+    assert "national_scheme=true" in prompt and "scope=전국" in prompt and "농식품바우처" in prompt
+
+
+def test_validate_discovered_promotes_national_scheme_strips_prefix_and_keeps_compound():
+    titles = [
+        "[양산시 소식] 농식품 바우처 지원",
+        "예산군, 2027년 농식품바우처 신청 접수",
+        "[서울시] 서울사랑상품권 발행 안내",
+        "[양산시] 양산시 지원 소식",
+        "[수원시] 수원시 평생교육이용권 마감",
+        "[부산시] 부산시 카드 홍보 상품",
+        "[대전시] 대전시 의료비 지원",
+        "[인천시] 인천시 에너지바우처 접수",
+    ]
+    drops: dict[str, list[str]] = {}
+    items = [
+        # 양산시·예산군 띄어쓰기만 다른 같은 전국 제도 → 첫 건만 전국으로 승격, 둘째는 중복
+        dsc([0], "양산시 농식품 바우처", "양산시 농식품 바우처", scope="시군구", region="양산시",
+            group="농식품 바우처", similar_existing="다른 지역 글", national_scheme=True),
+        dsc([1], "예산군 농식품바우처", "예산군 농식품바우처", scope="시군구", region="예산군",
+            group="농식품바우처", national_scheme=True),
+        # '서울사랑상품권'처럼 지역명이 단어 일부인 이름은 떼지 않음
+        dsc([2], "서울사랑상품권", "서울사랑상품권", scope="광역", region="서울시", national_scheme=True),
+        # 지역명만 떼고 나면 이름이 비거나, 뗀 이름이 근거 제목에 없으면 탈락
+        dsc([3], "양산시", "양산시", scope="시군구", region="양산시", national_scheme=True),
+        dsc([0], "양산시 없는바우처", "양산시 없는바우처", scope="시군구", region="양산시", national_scheme=True),
+        # 전국 승격이어도 종료·광고·범위밖·중복(duplicate_of) 기존 검사는 그대로 유지
+        dsc([4], "수원시 평생교육이용권", "수원시 평생교육이용권", scope="시군구", region="수원시", national_scheme=True),
+        dsc([5], "부산시 카드 홍보 상품", "부산시 카드", scope="광역", region="부산시", public=False, national_scheme=True),
+        dsc([6], "대전시 의료비 지원", "대전시 의료비", scope="광역", region="대전시", field="건강·의료", national_scheme=True),
+        dsc([7], "인천시 에너지바우처", "인천시 에너지바우처", scope="광역", region="인천시",
+            duplicate_of="2026년 에너지바우처 신청 방법", national_scheme=True),
+    ]
+    out = validate_discovered(items, titles, [], drops=drops)
+    by = {s.name: s for s in out}
+    assert list(by) == ["농식품 바우처", "서울사랑상품권"]
+    fv = by["농식품 바우처"]
+    assert (fv.scope, fv.region, fv.group, fv.compare_with) == ("전국", "", "", ())
+    assert fv.query == "농식품 바우처" and fv.national_from_local is True and fv.source_regions == ("양산시",)
+    assert by["서울사랑상품권"].scope == "전국" and by["서울사랑상품권"].query == "서울사랑상품권"
+    assert drops == {
+        "중복": ["농식품바우처", "에너지바우처"],
+        "형식": ["양산시"],
+        "제목없음": ["없는바우처"],
+        "종료": ["평생교육이용권"],
+        "광고": ["카드 홍보 상품"],
+        "범위밖": ["의료비 지원"],
+    }
+    # 기본 목록에 이미 있는 전국 제도와 겹치면 탈락(띄어쓰기 무시)
+    base_drops: dict[str, list[str]] = {}
+    assert validate_discovered([items[0]], titles, [seed("농식품바우처")], drops=base_drops) == []
+    assert base_drops == {"중복": ["농식품 바우처"]}
+    # region이 축약형('양산'·'서울')이고 name에 접미사('양산시'·'서울특별시')가 붙은 경우도 양방향 제거(결합명 보존)
+    bi_titles = ["[양산시 소식] 농식품 바우처 지원", "[서울] 서울특별시 평생교육이용권 접수", "[서울] 서울시사랑상품권 발행"]
+    bi_out = validate_discovered([
+        dsc([0], "양산시 농식품 바우처", "양산시 농식품 바우처", scope="시군구", region="양산", national_scheme=True),
+        dsc([1], "서울특별시 평생교육이용권", "서울시 평생교육이용권", scope="광역", region="서울", national_scheme=True),
+        dsc([2], "서울시사랑상품권", "서울시사랑상품권", scope="광역", region="서울", national_scheme=True),
+    ], bi_titles, [])
+    assert [(s.name, s.query, s.scope) for s in bi_out] == [
+        ("농식품 바우처", "농식품 바우처", "전국"),
+        ("평생교육이용권", "평생교육이용권", "전국"),
+        ("서울시사랑상품권", "서울시사랑상품권", "전국"),
+    ]
+    # region=""이지만 근거 제목에서 지역이 확인되는 경우(national_scheme=True / 지역 소식뿐인 scope=전국)
+    er_titles = [
+        "[양산시 소식] 농식품 바우처 지원",
+        "예산군, 2027년 농식품바우처 신청 접수",
+        "서울 평생교육이용권 신청 접수",
+        "[서울시] 서울사랑상품권 발행 안내",
+        "정부, 서울시 시범사업 평생교육바우처 전국 확대",
+        "대구 청년도약바우처 신청 접수",
+        "[대구] 대구사랑상품권 발행 안내",
+        "[양산시 소식] 청년문화이용권 신청 시작",
+        "정부, 청년문화이용권 전국 확대 안내",
+    ]
+    er_drops: dict[str, list[str]] = {}
+    er_out = validate_discovered([
+        # 양산·예산 두 건 모두 region="" → 근거 제목 지역명 제거 후 하나로 합쳐짐(source_regions 기록)
+        dsc([0], "양산시 농식품 바우처", "양산시 농식품 바우처", scope="전국", region="", national_scheme=True),
+        dsc([1], "예산군 농식품바우처", "예산군 농식품바우처", scope="전국", region="", national_scheme=True),
+        # 처음부터 scope=전국(national_scheme=False) + 지역 소식 제목('서울 …') → 접두사 '서울시' 제거
+        dsc([2], "서울시 평생교육이용권", "서울시 평생교육이용권", scope="전국", region="", national_scheme=False),
+        # 결합명('서울사랑상품권')은 region=""이어도 유지
+        dsc([3], "서울사랑상품권", "서울사랑상품권", scope="전국", region="", national_scheme=True),
+        # 비지역 소식 제목 + scope=전국(national_scheme=False) → 접두사 제거 안 함(제목에 '서울시 평생교육바우처' 없어 탈락)
+        dsc([4], "서울시 평생교육바우처", "서울시 평생교육바우처", scope="전국", region="", national_scheme=False),
+        # '대구'의 마지막 '구'를 행정 접미사로 오인하지 않고 '대구시'·'대구광역시' 접두사 제거(결합명 보존)
+        dsc([5], "대구시 청년도약바우처", "대구광역시 청년도약바우처", scope="전국", region="", national_scheme=True),
+        dsc([6], "대구사랑상품권", "대구사랑상품권", scope="전국", region="", national_scheme=True),
+        # 지역 소식 + 비지역 제목 혼합: national_scheme=False(scope=전국)는 미적용, national_scheme=True는 제거
+        dsc([7, 8], "양산시 청년문화이용권", "양산시 청년문화이용권", scope="전국", region="", national_scheme=False),
+        dsc([7, 8], "양산시 청년문화이용권", "양산시 청년문화이용권", scope="전국", region="", national_scheme=True),
+    ], er_titles, [], drops=er_drops)
+    assert [(s.name, s.query, s.scope, s.source_regions) for s in er_out] == [
+        ("농식품 바우처", "농식품 바우처", "전국", ("양산시",)),
+        ("평생교육이용권", "평생교육이용권", "전국", ("서울",)),
+        ("서울사랑상품권", "서울사랑상품권", "전국", ()),
+        ("청년도약바우처", "청년도약바우처", "전국", ("대구",)),
+        ("대구사랑상품권", "대구사랑상품권", "전국", ()),
+        ("청년문화이용권", "청년문화이용권", "전국", ("양산시",)),
+    ]
+    assert er_drops == {"중복": ["농식품바우처"], "제목없음": ["서울시 평생교육바우처", "양산시 청년문화이용권"]}
+
+
+@pytest.mark.parametrize("url, expected", [
+    ("https://www.foodvoucher.go.kr/info", True),
+    ("https://www.mohw.go.kr/a", True),
+    ("https://basicpension.mohw.go.kr/a", True),
+    ("https://www.bokjiro.go.kr/a", True),
+    ("https://www.gov.kr/portal/a", True),
+    ("https://www.korea.kr/news/a", True),
+    ("https://www.energyv.or.kr/a", True),
+    ("https://www.seoul.go.kr/a", False),
+    ("https://www.gg.go.kr/a", False),
+    ("https://www.gyeongnam.go.kr/a", False),
+    ("https://www.yangsan.go.kr/a", False),
+    ("https://www.yesan.go.kr/a", False),
+    ("https://www.pc.go.kr/a", False),
+    ("https://blog.naver.com/a", False),
+])
+def test_is_national_official(url, expected):
+    from src.topic_finder import is_national_official
+    assert is_national_official(url) is expected
+
+
+def test_promoted_and_local_news_national_require_central_official_site():
+    s = FakeSearch(
+        news={
+            "지원금 신청 시작": [
+                news("[양산시 소식] 농식품 바우처 지원"),
+                news("예산군, 2027년 농식품바우처 신청 접수"),
+                news("[서울시] 서울사랑상품권 발행 안내"),
+                news("[양산시 소식] 양산복지쿠폰 신청 시작"),
+                news("[화성시] 화성시 기본수당 신청 시작"),
+            ],
+        },
+        web={
+            "2026년 농식품 바우처": [
+                gov("양산시 농식품 바우처", "https://www.yangsan.go.kr/fv"),
+                gov("농식품 바우처 안내", "https://www.foodvoucher.go.kr/info"),
+            ],
+            "2026년 서울사랑상품권": [gov("서울사랑상품권 안내", "https://www.seoul.go.kr/pay")],
+            "2026년 양산복지쿠폰": [gov("양산복지쿠폰", "https://www.yangsan.go.kr/coupon")],
+            "2026년 기본수당": [gov("화성시 기본수당", "https://www.hscity.go.kr/basic")],
+        },
+    )
+    disc = DiscoveredList(items=[
+        dsc([0], "양산시 농식품 바우처", "양산시 농식품 바우처", scope="시군구", region="양산시", national_scheme=True),
+        dsc([1], "예산군 농식품바우처", "예산군 농식품바우처", scope="시군구", region="예산군", national_scheme=True),
+        dsc([2], "서울사랑상품권", "서울사랑상품권", scope="광역", region="서울시", national_scheme=True),
+        # 처음부터 scope=전국(national_scheme=False)이지만 근거 제목이 모두 지역 소식 → 중앙 사이트 확인 적용
+        dsc([3], "양산복지쿠폰", "양산복지쿠폰", scope="전국", region="", national_scheme=False),
+        dsc([4], "화성시 기본수당", "화성시 기본수당", scope="시군구", region="화성시", national_scheme=True),
+    ]).model_dump_json()
+    phrased = PhrasedList(items=[
+        # AI가 참고 뉴스의 지역명을 다시 넣으면 코드 검사로 걸려 기본 문장으로 대체
+        {"key": "농식품바우처:2026:new", "topic": "양산시 농식품 바우처 신청 자격과 지원 대상"},
+    ]).model_dump_json()
+    gen = FakeGen([disc, phrased])
+    result = find_candidates(s, TopicWriter(gen), [], [], today=TODAY, slot=0)
+    assert [c.seed.name for c in result.candidates] == ["농식품 바우처"]
+    c = result.candidates[0]
+    assert c.seed.scope == "전국" and c.seed.region == ""
+    assert c.official_hosts[0] == "foodvoucher.go.kr"
+    assert c.topic == "농식품 바우처 신청 자격과 받는 방법"
+    assert "양산" not in c.topic and "예산" not in c.topic
+    assert result.stats.assess_drops["전국확인안됨"] == ["서울사랑상품권", "양산복지쿠폰", "기본수당"]
+    assert "전국확인안됨 3" in result.summary
+    # 이미 쓴 글(띄어쓰기만 다름)이면 기작성으로 빠짐
+    already = find_candidates(
+        s, TopicWriter(FakeGen([disc])), [], [written("농식품바우처")], today=TODAY, slot=0,
+    )
+    assert already.candidates == []
+    assert "농식품 바우처" in already.stats.assess_drops.get("기작성", [])
+    # 공식 결과가 아예 0건인 전국 승격 후보도 '전국확인안됨'으로 기록
+    empty_s = FakeSearch(
+        news={"지원금 신청 시작": [news("[양산시 소식] 빈결과바우처 신청 시작")]},
+        web={"2026년 빈결과바우처": []},
+    )
+    empty_disc = DiscoveredList(items=[
+        dsc([0], "양산시 빈결과바우처", "양산시 빈결과바우처", scope="시군구", region="양산시", national_scheme=True),
+    ]).model_dump_json()
+    empty_res = find_candidates(empty_s, TopicWriter(FakeGen([empty_disc])), [], [], today=TODAY, slot=0)
+    assert empty_res.candidates == []
+    assert empty_res.stats.assess_drops == {"전국확인안됨": ["빈결과바우처"]}
+    # 해가 바뀐 new_year 분기에서도 전국 승격 후보는 지자체 사이트만 있으면 탈락, 중앙 사이트면 통과
+    ny_local = FakeSearch(web={"2027년 농식품 바우처": [gov("2027년 농식품 바우처 안내", "https://www.yangsan.go.kr/a")]})
+    ny_seed = Seed("농식품 바우처", "농식품 바우처", (), "지원금", discovered=True, scope="전국",
+                   news_titles=("[양산시 소식] 농식품 바우처 지원",), national_from_local=True)
+    ny_drop = find_candidates(ny_local, None, [ny_seed], [written("농식품바우처", year=2026)], today=date(2027, 1, 10))
+    assert ny_drop.candidates == [] and ny_drop.stats.assess_drops == {"전국확인안됨": ["농식품 바우처"]}
+    ny_central = FakeSearch(web={"2027년 농식품 바우처": [
+        gov("2027년 농식품 바우처 안내", "https://www.yangsan.go.kr/a"),
+        gov("2027년 농식품 바우처 안내", "https://www.foodvoucher.go.kr/a"),
+    ]})
+    ny_ok = find_candidates(ny_central, None, [ny_seed], [written("농식품바우처", year=2026)], today=date(2027, 1, 10))
+    assert [(c.kind, c.year, c.official_hosts[0]) for c in ny_ok.candidates] == [("new_year", 2027, "foodvoucher.go.kr")]
+
+
+def test_real_regional_schemes_and_compare_grouping_stay_intact():
+    s = FakeSearch(
+        news={
+            "지원금 신청 시작": [
+                news("경기도 어린이 청소년 교통비 지원 신청 시작"),
+                news("서울시 청년 수당 모집 시작"),
+                news("부산시 청년 수당 신청 접수"),
+            ],
+        },
+        web={
+            "2026년 경기도 어린이 청소년 교통비": [gov("경기도 어린이 청소년 교통비", "https://www.gg.go.kr/bus")],
+            "2026년 청년 수당": [gov("청년 수당 안내", "https://www.seoul.go.kr/youth")],
+        },
+    )
+    disc = DiscoveredList(items=[
+        dsc([0], "경기도 어린이 청소년 교통비", "경기 청소년 교통비", scope="광역", region="경기도",
+            group="어린이 청소년 교통비", agency="경기도", national_scheme=False),
+        dsc([1], "서울시 청년 수당", "서울 청년 수당", scope="광역", region="서울시",
+            group="청년 수당", agency="서울시", national_scheme=False),
+        dsc([2], "부산시 청년 수당", "부산 청년 수당", scope="광역", region="부산시",
+            group="청년 수당", agency="부산시", national_scheme=False),
+    ]).model_dump_json()
+    phrased = PhrasedList(items=[
+        {"key": "경기도어린이청소년교통비:2026:new", "topic": "경기도 어린이 청소년 교통비 신청 대상과 방법"},
+        {"key": "청년수당지역별비교:2026:new", "topic": "청년 수당 지역별 비교 대상과 지원 금액"},
+    ]).model_dump_json()
+    result = find_candidates(s, TopicWriter(FakeGen([disc, phrased])), [], [], today=TODAY, slot=0)
+    by = {c.seed.name: c for c in result.candidates}
+    assert set(by) == {"경기도 어린이 청소년 교통비", "청년 수당 지역별 비교"}
+    gg = by["경기도 어린이 청소년 교통비"]
+    assert gg.seed.scope == "광역" and gg.seed.region == "경기도" and not gg.seed.compare_with
+    assert gg.topic == "경기도 어린이 청소년 교통비 신청 대상과 방법"
+    cmp = by["청년 수당 지역별 비교"]
+    assert cmp.seed.compare_with == ("서울시", "부산시")
+
+
+def test_phrase_prompt_and_valid_topic_block_regions_for_promoted_national_only():
+    from src.topic_finder import build_phrase_prompt
+    promoted = Candidate(
+        Seed("농식품 바우처", "농식품 바우처", (), "지원금", discovered=True, scope="전국",
+             news_titles=("[양산시 소식] 농식품 바우처 지원",), national_from_local=True,
+             source_regions=("양산시",)),
+        "new", 2026, news_titles=["[양산시 소식] 농식품 바우처 지원"],
+    )
+    prompt = build_phrase_prompt([promoted])
+    assert "범위=전국" in prompt and "지역명을 넣지 않는다" in prompt
+    assert valid_topic("농식품 바우처 신청 자격과 지원 대상", promoted)
+    assert valid_topic("저소득가구 농식품 바우처 신청 자격과 한도", promoted)
+    assert valid_topic("농식품 바우처 신청 자격과 방법도 확인", promoted)
+    assert valid_topic("농식품 바우처 신청시 확인 사항 정리", promoted)
+    assert not valid_topic("양산시 농식품 바우처 신청 자격과 지원 대상", promoted)
+    assert not valid_topic("2026년 양산시 농식품 바우처 신청 방법", promoted)
+    assert not valid_topic("양산 농식품 바우처 신청 자격과 지원 방법", promoted)
+    assert not valid_topic("경남 농식품 바우처 신청 자격과 지원 방법", promoted)
+    assert not valid_topic("화성시 농식품 바우처 신청 자격과 지원 방법", promoted)
+    assert not valid_topic("농식품 바우처 화성시 신청 대상과 방법", promoted)
+    assert not valid_topic("농식품 바우처 화성시에서 신청 방법", promoted)
+    # 기본 전국 제도(도시가스 등)에는 오탐 없음
+    gas = Candidate(seed("도시가스 요금 경감", cat="절약"), "new", 2026)
+    assert valid_topic("도시가스 요금 경감 신청 자격과 받는 방법", gas)
