@@ -14,7 +14,7 @@
 - 2027-01-05 `69eb7c` 세법 공포(글 55·57·473) / `939766` 당근카페 1월 개편 · 01-06 `93d964` 크레딧 게이트 첫 전환 · 01-11 `8187eb` 1월 비용·한도 · 01-21 `d9f59c` 글 제목 변경 효과 재비교 · 01-15 `855105` 미룬 실패 작업 10개·보류 2개
 
 지휘자가 할 일·결정:
-- 구글 색인 요청 다음 10편(목록은 최근 기록 12-27). 하루 약 10편, 같은 글 반복 요청 안 함
+- 구글 색인 요청: 두 번째 10편은 12-28 요청 끝, 결과 확인 남음(목록은 최근 기록 12-27). 버튼 자동화는 공식 API가 없어 권하지 않음, 대신 "요청할 글 목록" 매일 텔레그램 발송을 제안(답 대기)
 - 글 447·222·186 갱신할지(내용은 최근 기록 12-27)
 - 보류 글 3편(자동 발행 안 되게 `manual_publish` 표시, 12-25 "1"): 98(성실사업자 월세, 세법 공포 확인 `69eb7c` 뒤), 110(당근카페, `939766` 뒤), 102(공익직불금: 농외소득 기준 3,700만→4,700만 원 수정 필요. 농지는 농식품부 2026-08-26 보도자료로 확인, 임업은 산림청 원문 미확인. 2027년 신청 공고 뒤)
 - AI 교차 검수 시험 영상(`docs/drafts/ai-cross-review/`)을 새 유튜브 채널에 올릴지. 늦게 올리면 요금·약관 다시 확인
@@ -62,7 +62,7 @@
 
 ### 2026-12-27 구글 색인 요청 10편 확인, 다음 10편 고름 (Claude, 조회만)
 - 요청한 10편 중 9편 등록(모두 12-26 19:33~21:03 KST에 수집), youth-first-pension-premium-support만 '발견됨·안 읽음'. 공개 91편 중 등록 50(어제 88편 중 41), 발견됨·안 읽음 19, 모름 22. 요청 덕분이라고 단정하지 않음
-- 다음 요청 후보 10편(지휘자가 서치 콘솔에서 직접, 요청 여부 미확인): business-stability-voucher, gyeonggi-youth-transport-support, seoul-youth-ai-voucher, health-insurance-dependent-eligibility, national-tax-refund-inquiry-guide, unclaimed-financial-assets-guide, tax-correction-refund-period-guide, pregnancy-childbirth-medical-expenses-voucher, retirement-pension-interim-withdrawal, national-pension-childbirth-credit
+- 두 번째 묶음 10편(12-28 지휘자가 서치 콘솔에서 요청함, 결과 확인 전. 다시 요청하지 않음): business-stability-voucher, gyeonggi-youth-transport-support, seoul-youth-ai-voucher, health-insurance-dependent-eligibility, national-tax-refund-inquiry-guide, unclaimed-financial-assets-guide, tax-correction-refund-period-guide, pregnancy-childbirth-medical-expenses-voucher, retirement-pension-interim-withdrawal, national-pension-childbirth-credit
 - 갱신이 필요해 뺀 글(공식 원문 대조, 글은 안 고침): 447 청년 주택드림 청약통장(소득 5천만→7천만 원, 11-30 시행, 지금 이미 틀림) / 222 국민취업지원제도(수당 월 60만→65만 원, 1월부터) / 186 첫만남이용권(신청 절차 폐지·자동지급, 2027-01-21 시행 예정). 한계: 피부양자·임신출산 진료비의 2027년 변경 여부는 공식 확인 못 함
 
 ### 2026-12-27 내용 갱신이 필요한 글은 자동 발행을 멈춤 (Claude, 지휘자 "1")
