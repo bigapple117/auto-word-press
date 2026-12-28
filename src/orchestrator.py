@@ -34,7 +34,7 @@ from src.content_schema import MasterContent
 from src.pipeline import (PipelineError, Services, gather_sources, gathered_usable, job_dir, make_content,
                           make_draft, make_tts, make_video,
                           pick_media, request_approval, sources_from)
-from src import api_pause, auto_refresh, credit_gate, daily_guard, deadline, digest, freshness, login_watch, news_gate, refresh, relay_watch, self_fix, source_watch, topic_service
+from src import api_pause, auto_refresh, credit_gate, daily_guard, deadline, digest, freshness, index_requests, login_watch, news_gate, refresh, relay_watch, self_fix, source_watch, topic_service
 from src.daily_guard import DailyGuard
 from src.telegram_notifier import CreditAction, Decision, NextAction, RefreshCommand, StaleAction, TelegramError, TopicAction
 from src.wp_client import WPError
@@ -2087,6 +2087,20 @@ def run_forever(services: Services, stop: threading.Event | None = None) -> None
                     log.exception("글 점검 오류")
 
         threading.Thread(target=freshness_check, name="freshness", daemon=True).start()
+
+        if (settings.google_service_account_file or "").strip():
+            def index_request_check() -> None:
+                """하루 한 번(오전 9시 이후) 구글에 아직 색인되지 않은 글 목록을 텔레그램으로 보낸다."""
+                deps = index_requests.Deps(services.wp, services.telegram, settings)
+                while not stop.wait(index_requests.CHECK_SECONDS):
+                    try:
+                        note = index_requests.run_if_due(deps)
+                        if note:
+                            log.info("구글 색인 요청: %s", note)
+                    except Exception:  # noqa: BLE001
+                        log.exception("구글 색인 요청 오류")
+
+            threading.Thread(target=index_request_check, name="index-requests", daemon=True).start()
 
         def source_check() -> None:
             """하루 한 번(오후 2시 이후) 발행 글의 근거 공식 페이지를 다시 읽어 글에 영향 있는 변화를 알린다."""
