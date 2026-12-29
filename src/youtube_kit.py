@@ -10,6 +10,7 @@ import re
 from decimal import Decimal, InvalidOperation
 from dataclasses import dataclass, field
 
+from src.blog_html import reference_note_text
 from src.content_schema import MasterContent
 
 TITLE_MAX = 100          # 유튜브 제목 한도
@@ -55,7 +56,7 @@ def build_upload_kit(content: MasterContent, post_url: str) -> UploadKit:
     lines = [
         content.meta_description.strip(),
         "",
-        f"정보 기준: {content.reference_note.strip()}",
+        f"정보 기준: {reference_note_text(content.reference_note)}",
         "",
         "자세한 조건과 신청 방법은 블로그 잘체크에서 확인하세요(프로필 링크).",
         post_url,
@@ -77,7 +78,7 @@ def clip_text(content: MasterContent, tags: list[str], post_url: str) -> str:
         content.shorts.title.strip(),
         "",
         content.meta_description.strip(),
-        f"정보 기준: {content.reference_note.strip()}",
+        f"정보 기준: {reference_note_text(content.reference_note)}",
         "",
         "자세한 조건과 신청 방법은 블로그 잘체크에서 확인하세요.",
         post_url,

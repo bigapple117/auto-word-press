@@ -20,7 +20,9 @@ def test_kit_has_title_link_reference_and_hashtags_last():
     c = content(tags=["홈택스"])
     kit = build_upload_kit(c, "https://jalcheck.com/a/")
     assert kit.title == c.shorts.title
-    assert "https://jalcheck.com/a/" in kit.description and c.reference_note in kit.description
+    assert "https://jalcheck.com/a/" in kit.description
+    for text in (kit.description, kit.clip_text):         # "정보 기준: … 기준"으로 겹치지 않게
+        assert "정보 기준: 2026년 정기신청(2025년 소득)\n" in text
     assert kit.description.splitlines()[-1] == " ".join(kit.hashtags)
 
 
