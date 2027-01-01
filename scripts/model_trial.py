@@ -3,7 +3,8 @@
 발행·장부 기록 없음. 예비 모델(차선·lite)로 넘어가지 않게 모델 하나만 쓴다. Flex는 한 번 시도하고 혼잡하면 바로 일반 요금.
 자료 캐시는 지원하는 모델(--cache-models)에만 켠다(Gemini 4는 createCachedContent 미지원).
 
-    nice -n 15 .venv/bin/python scripts/model_trial.py "주제" --models gemini-4-hydrogen [--sources-from 경로/sources.json]
+    nice -n 15 .venv/bin/python scripts/model_trial.py "주제" --models gemini-4-hydrogen [--sources-from 경로/sources.json] [--thinking low]
+--thinking은 시험하는 모델의 생각 정도(없으면 모델 기본값). 생각 토큰도 출력 요금이라 비용 차이가 크다.
 --sources-from이 없으면 실제 작업처럼 자료를 새로 모은다(이때 법령 고르기 등에 기본 모델 호출이 생김).
 결과: data/model_trial/<시각>/<모델>/content.json·blog.html·usage.json, report.txt
 """
@@ -21,6 +22,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from google.genai import types  # noqa: E402
+
 from src import db  # noqa: E402
 from src.ai_generator import ContentGenerator  # noqa: E402
 from src.blog_html import render_blog_html  # noqa: E402
@@ -32,6 +35,7 @@ PRICES = {
     "gemini-3.8-flash": {"input": 0.75, "cache_read": 0.075, "output": 3.75, "storage_hour": 0.50},
     "gemini-3.8-flash@2027": {"input": 1.50, "cache_read": 0.15, "output": 7.50, "storage_hour": 1.00},
     "gemini-4-hydrogen": {"input": 1.50, "cache_read": 0.075, "output": 7.50, "storage_hour": 0.0},
+    "gemini-helium": {"input": 1.50, "cache_read": 0.075, "output": 7.50, "storage_hour": 0.0},  # 2027-01-01 확인
     "gemini-4-neon": {"input": 3.00, "cache_read": 0.15, "output": 15.00, "storage_hour": 0.0},
 }
 KRW = 1470
@@ -47,11 +51,23 @@ def cost_usd(price: dict, rows: list[dict], cache_tokens: int, cache_hours: floa
     return total + cache_tokens * price["storage_hour"] * cache_hours / 1e6
 
 
-def run(settings, model: str, cache: bool, topic, sources, news, recent, out: Path) -> str:
+def set_thinking(client, level: str) -> None:
+    """이 클라이언트의 모든 글쓰기 요청에 생각 정도를 넣는다(운영 코드 ai_generator는 그대로 둔다)."""
+    send = client.models.generate_content
+
+    def with_level(*, config, **kw):
+        config = config.model_copy(update={"thinking_config": types.ThinkingConfig(thinking_level=level)})
+        return send(config=config, **kw)
+    client.models.generate_content = with_level
+
+
+def run(settings, model: str, cache: bool, topic, sources, news, recent, out: Path, thinking: str | None = None) -> str:
     s = dataclasses.replace(settings, gemini_model=model)
     gen = ContentGenerator.from_settings(s, second_model=None, fallback_model=None, cache=cache,
                                          flex_waits=(), flex_log=None)  # 시험은 Flex 통계에 섞지 않음
     gen.usage = []
+    if thinking:
+        set_thinking(gen.client, thinking)
     created: list[int] = []
     create = gen.client.caches.create
 
@@ -77,7 +93,7 @@ def run(settings, model: str, cache: bool, topic, sources, news, recent, out: Pa
              f"(약 {cost_usd(PRICES[k], gen.usage, sum(created), hours) * KRW:.0f}원, {k})"
              for k in (model, f"{model}@2027") if k in PRICES]
     return "\n".join([
-        f"[{model}{', 캐시' if cache else ''}] 실제 모델 {result.model}, 작성 {result.attempts}회, {hours * 60:.0f}분",
+        f"[{model}{', 캐시' if cache else ''}{f', 생각 {thinking}' if thinking else ''}] 실제 모델 {result.model}, 작성 {result.attempts}회, {hours * 60:.0f}분",
         f"  요청 {len(gen.usage)}번, 입력 {sum(r['prompt'] for r in gen.usage):,}토큰"
         f"(캐시 읽기 {sum(r['cached'] for r in gen.usage):,}), 출력 {sum(r['output'] for r in gen.usage):,}"
         f" + 생각 {sum(r['thoughts'] for r in gen.usage):,}, 캐시 크기 {sum(created):,}",
@@ -94,6 +110,7 @@ def main() -> int:
     ap.add_argument("--models", default="gemini-4-hydrogen")
     ap.add_argument("--cache-models", default="gemini-3.8-flash,gemini-3.6-flash")
     ap.add_argument("--sources-from", type=Path, help="예전 시험의 sources.json(같은 자료로 비교)")
+    ap.add_argument("--thinking", choices=("low", "medium", "high"), help="생각 정도(기본: 모델 기본값)")
     args = ap.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
     settings = load_settings()
@@ -118,7 +135,8 @@ def main() -> int:
     cache_models = set(args.cache_models.split(","))
     for model in args.models.split(","):
         try:
-            lines.append(run(settings, model, model in cache_models, args.topic, sources, news, recent, out / model))
+            lines.append(run(settings, model, model in cache_models, args.topic, sources, news, recent, out / model,
+                             args.thinking))
         except Exception as e:   # 한 모델 실패가 다른 모델 시험을 막지 않게
             lines.append(f"[{model}] 실패: {type(e).__name__}: {e}")
         (out / "report.txt").write_text("\n".join(lines), encoding="utf-8")
